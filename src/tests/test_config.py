@@ -26,8 +26,26 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config.d_model, MODEL_SIZES["base"]["d_model"])
         self.assertEqual(config.num_layers, MODEL_SIZES["base"]["num_layers"])
         self.assertEqual(config.attn_pattern, "alternate")
+        self.assertIsNone(config.attn_layers)
         with self.assertRaises(ValueError):
             TFSpecFormerConfig(attn_pattern="softmax")
+
+    def test_size_presets_select_relu_layers(self):
+        expected = {
+            "tiny": [2, 4],
+            "small": [2, 5],
+            "base": [2, 5],
+            "large": [2, 5, 8],
+        }
+        for name, layers in expected.items():
+            config = TFSpecFormerConfig.from_size(name)
+            relu_layers = [
+                index + 1
+                for index, kind in enumerate(config.attn_layers)
+                if kind == "relu"
+            ]
+            self.assertEqual(relu_layers, layers)
+            self.assertEqual(len(config.attn_layers), config.num_layers)
 
     def test_hidden_width_must_match_heads(self):
         with self.assertRaises(ValueError):

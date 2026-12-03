@@ -24,7 +24,9 @@ class TFSpecFormerEncoderBlock(nn.Module):
     def __init__(self, config: TFSpecFormerConfig, layer_idx: int) -> None:
         super().__init__()
         self.layer_idx = layer_idx
-        time_kind, group_kind = attention_kinds(config.attn_pattern, layer_idx)
+        time_kind, group_kind = attention_kinds(
+            config.attn_pattern, layer_idx, config.attn_layers
+        )
         self.time_attn = TimeSelfAttention(config, kind=time_kind)
         self.group_attn = GroupSelfAttention(config, kind=group_kind)
         self.ffn = FeedForward(config)

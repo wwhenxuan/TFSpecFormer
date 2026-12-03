@@ -54,14 +54,25 @@ class RoPE(nn.Module):
         return query, key
 
 
-def attention_kinds(pattern: str, layer_idx: int) -> tuple[str, str]:
+def attention_kinds(
+    pattern: str,
+    layer_idx: int,
+    attn_layers: list[str] | None = None,
+) -> tuple[str, str]:
     """Return ``(time_kind, group_kind)`` for one encoder block.
 
-    ``alternate`` puts softmax attention and ReLU attention in the same block, on
-    opposite axes, and swaps the assignment on the next block. An even depth then
-    gives each axis the same number of both heads, so both the time mask and the
-    group mask are applied by both mechanisms.
+    ``attn_layers`` assigns one kind to the whole block, so the time axis and the
+    group axis use the same attention. Without that list, ``alternate`` puts
+    softmax attention and ReLU attention on opposite axes and swaps them on the
+    next block.
     """
+    if attn_layers is not None:
+        kind = attn_layers[layer_idx]
+        if kind not in ("mha", "relu"):
+            raise ValueError(
+                f"attn_layers[{layer_idx}] must be 'mha' or 'relu', found {kind!r}."
+            )
+        return kind, kind
     if pattern == "mha":
         return "mha", "mha"
     if pattern == "relu":
@@ -172,6 +183,7 @@ class _QKVAttention(nn.Module):
     ) -> AttentionOutput:
         query, key, value, gate = self._project(hidden_states)
         if self.use_rope:
+            # Both Multihead and ReLU attention use RoPE
             if position_ids is None:
                 raise ValueError("position_ids are required when use_rope=True.")
             query, key = self.rope(query, key, position_ids)

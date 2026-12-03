@@ -36,6 +36,9 @@ class AttentionTest(unittest.TestCase):
         self.assertEqual(attention_kinds("alternate", 1), ("relu", "mha"))
         self.assertEqual(attention_kinds("mha", 1), ("mha", "mha"))
         self.assertEqual(attention_kinds("relu", 0), ("relu", "relu"))
+        schedule = ["mha", "relu", "mha", "relu"]
+        self.assertEqual(attention_kinds("alternate", 1, schedule), ("relu", "relu"))
+        self.assertEqual(attention_kinds("alternate", 0, schedule), ("mha", "mha"))
 
     def test_headwise_gate_changes_the_output(self):
         module = MultiHeadAttention(self.config, use_rope=False).eval()

@@ -15,22 +15,40 @@ class DatasetMode(str, Enum):
 MASK_MODES = ("future", "random", "group", "staggered")
 
 # Width and depth presets used to check scaling. d_model == num_heads * d_kv.
+# ``attn_layers`` is 0-based. Listed layers are 1-based:
+# tiny uses ReLU on layers 2 and 4; small and base on 2 and 5; large on 2, 5, and 8.
 MODEL_SIZES = {
-    "tiny": {"d_model": 256, "d_kv": 64, "d_ff": 768, "num_layers": 4, "num_heads": 4},
+    "tiny": {
+        "d_model": 256,
+        "d_kv": 64,
+        "d_ff": 768,
+        "num_layers": 4,
+        "num_heads": 4,
+        "attn_layers": ["mha", "relu", "mha", "relu"],
+    },
     "small": {
         "d_model": 384,
         "d_kv": 64,
         "d_ff": 1152,
         "num_layers": 6,
         "num_heads": 6,
+        "attn_layers": ["mha", "relu", "mha", "mha", "relu", "mha"],
     },
-    "base": {"d_model": 512, "d_kv": 64, "d_ff": 1536, "num_layers": 6, "num_heads": 8},
+    "base": {
+        "d_model": 512,
+        "d_kv": 64,
+        "d_ff": 1536,
+        "num_layers": 6,
+        "num_heads": 8,
+        "attn_layers": ["mha", "relu", "mha", "mha", "relu", "mha"],
+    },
     "large": {
         "d_model": 768,
         "d_kv": 64,
         "d_ff": 3072,
-        "num_layers": 12,
+        "num_layers": 8,
         "num_heads": 12,
+        "attn_layers": ["mha", "relu", "mha", "mha", "relu", "mha", "mha", "relu"],
     },
 }
 
@@ -106,6 +124,7 @@ class TFSpecFormerConfig(PretrainedConfig):
         dropout_rate: float = 0.1,
         attn_output_gate: Optional[str] = "headwise",
         attn_pattern: Literal["mha", "relu", "alternate"] = "alternate",
+        attn_layers: Optional[List[str]] = None,
         qk_norm: bool = False,
         layer_norm_epsilon: float = 1e-6,
         initializer_factor: float = 0.05,
@@ -126,6 +145,16 @@ class TFSpecFormerConfig(PretrainedConfig):
             raise ValueError(
                 f"attn_pattern must be 'mha', 'relu', or 'alternate', found {attn_pattern!r}."
             )
+        if attn_layers is not None:
+            if len(attn_layers) != num_layers:
+                raise ValueError(
+                    f"attn_layers has length {len(attn_layers)}, expected {num_layers}."
+                )
+            invalid = [kind for kind in attn_layers if kind not in ("mha", "relu")]
+            if invalid:
+                raise ValueError(
+                    f"attn_layers entries must be 'mha' or 'relu', found {invalid}."
+                )
         if "gated" in feed_forward_proj:
             raise ValueError("gated feed-forward activations are not supported.")
 
@@ -137,6 +166,7 @@ class TFSpecFormerConfig(PretrainedConfig):
         self.dropout_rate = dropout_rate
         self.attn_output_gate = attn_output_gate
         self.attn_pattern = attn_pattern
+        self.attn_layers = list(attn_layers) if attn_layers is not None else None
         self.qk_norm = qk_norm
         self.layer_norm_epsilon = layer_norm_epsilon
         self.initializer_factor = initializer_factor
