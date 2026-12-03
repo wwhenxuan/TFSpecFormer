@@ -105,6 +105,7 @@ class TFSpecFormerConfig(PretrainedConfig):
         num_heads: int = 8,
         dropout_rate: float = 0.1,
         attn_output_gate: Optional[str] = "headwise",
+        attn_pattern: Literal["mha", "relu", "alternate"] = "alternate",
         qk_norm: bool = False,
         layer_norm_epsilon: float = 1e-6,
         initializer_factor: float = 0.05,
@@ -121,6 +122,10 @@ class TFSpecFormerConfig(PretrainedConfig):
             )
         if attn_output_gate not in ("headwise", "elementwise", "none"):
             raise ValueError(f"attn_output_gate {attn_output_gate} is not supported.")
+        if attn_pattern not in ("mha", "relu", "alternate"):
+            raise ValueError(
+                f"attn_pattern must be 'mha', 'relu', or 'alternate', found {attn_pattern!r}."
+            )
         if "gated" in feed_forward_proj:
             raise ValueError("gated feed-forward activations are not supported.")
 
@@ -131,6 +136,7 @@ class TFSpecFormerConfig(PretrainedConfig):
         self.num_heads = num_heads
         self.dropout_rate = dropout_rate
         self.attn_output_gate = attn_output_gate
+        self.attn_pattern = attn_pattern
         self.qk_norm = qk_norm
         self.layer_norm_epsilon = layer_norm_epsilon
         self.initializer_factor = initializer_factor

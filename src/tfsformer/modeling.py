@@ -7,10 +7,10 @@ from tfsformer.configuration import TFSpecFormerConfig
 from tfsformer.layers import (
     FeedForward,
     GroupSelfAttention,
-    MemoryAttention,
     RMSNorm,
     ResidualBlock,
     TimeSelfAttention,
+    attention_kinds,
 )
 from tfsformer.output import (
     TFSpecFormerEncoderBlockOutput,
@@ -21,10 +21,12 @@ from tfsformer.utils import InstanceNorm, content_mask, pad_left
 
 
 class TFSpecFormerEncoderBlock(nn.Module):
-    def __init__(self, config: TFSpecFormerConfig) -> None:
+    def __init__(self, config: TFSpecFormerConfig, layer_idx: int) -> None:
         super().__init__()
-        self.time_attn = TimeSelfAttention(config)
-        self.group_attn = GroupSelfAttention(config)
+        self.layer_idx = layer_idx
+        time_kind, group_kind = attention_kinds(config.attn_pattern, layer_idx)
+        self.time_attn = TimeSelfAttention(config, kind=time_kind)
+        self.group_attn = GroupSelfAttention(config, kind=group_kind)
         self.ffn = FeedForward(config)
 
     def forward(
@@ -59,7 +61,8 @@ class TFSpecFormerEncoder(nn.Module):
     def __init__(self, config: TFSpecFormerConfig) -> None:
         super().__init__()
         self.blocks = nn.ModuleList(
-            TFSpecFormerEncoderBlock(config) for _ in range(config.num_layers)
+            TFSpecFormerEncoderBlock(config, layer_idx)
+            for layer_idx in range(config.num_layers)
         )
         self.final_norm = RMSNorm(config.d_model, eps=config.layer_norm_epsilon)
         self.dropout = nn.Dropout(config.dropout_rate)
@@ -174,8 +177,6 @@ class TFSpecFormerModel(PreTrainedModel):
                 nn.init.zeros_(module.bias)
         elif isinstance(module, RMSNorm):
             nn.init.ones_(module.weight)
-        elif isinstance(module, MemoryAttention):
-            nn.init.normal_(module.memory, mean=0.0, std=factor)
 
     def _compute_loss(
         self, pred: torch.Tensor, target: torch.Tensor, loss_mask: torch.Tensor

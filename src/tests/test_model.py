@@ -9,6 +9,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tests.support import tiny_config
+from tfsformer.layers import MultiHeadAttention, ReLUAttention
 from tfsformer.modeling import TFSpecFormerEncoder, TFSpecFormerModel
 
 
@@ -36,15 +37,29 @@ class ModelTest(unittest.TestCase):
         output = self.model(values, input_mask, group_ids, output_attentions=True)
         self.assertEqual(tuple(output.quantile_preds.shape), (4, 3, 16))
         self.assertTrue(torch.isfinite(output.loss))
-        self_weight = output.time_attn_weights[-1][0, 0, -1, -1]
+        self_weight = output.time_attn_weights[0][0, 0, -1, -1]
         cross_group = output.group_attn_weights[-1][:, :, 0, 2]
         self.assertGreater(self_weight.item(), 0.0)
         self.assertTrue(torch.all(cross_group < 1e-5))
+        self.assertIsInstance(
+            self.model.encoder.blocks[0].time_attn.attn, MultiHeadAttention
+        )
+        self.assertIsInstance(
+            self.model.encoder.blocks[0].group_attn.attn, ReLUAttention
+        )
+        self.assertIsInstance(
+            self.model.encoder.blocks[1].time_attn.attn, ReLUAttention
+        )
+        self.assertIsInstance(
+            self.model.encoder.blocks[1].group_attn.attn, MultiHeadAttention
+        )
 
         self.model.train()
         supervised = self.model(values, input_mask, group_ids)
         supervised.loss.backward()
-        self.assertIsNotNone(self.model.encoder.blocks[0].time_attn.attn.memory.grad)
+        value_grad = self.model.encoder.blocks[0].time_attn.attn.v.weight.grad
+        self.assertIsNotNone(value_grad)
+        self.assertTrue(torch.isfinite(value_grad).all())
 
     def test_loss_ignores_visible_targets_and_uses_masked_targets(self):
         pred = torch.randn(2, 3, 8)

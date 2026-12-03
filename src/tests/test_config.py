@@ -25,6 +25,9 @@ class ConfigTest(unittest.TestCase):
         config = TFSpecFormerConfig()
         self.assertEqual(config.d_model, MODEL_SIZES["base"]["d_model"])
         self.assertEqual(config.num_layers, MODEL_SIZES["base"]["num_layers"])
+        self.assertEqual(config.attn_pattern, "alternate")
+        with self.assertRaises(ValueError):
+            TFSpecFormerConfig(attn_pattern="softmax")
 
     def test_hidden_width_must_match_heads(self):
         with self.assertRaises(ValueError):

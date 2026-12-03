@@ -54,15 +54,38 @@ class RoPE(nn.Module):
         return query, key
 
 
-class MemoryAttention(nn.Module):
-    """
-    Bidirectional attention with a shared memory vector.
+def attention_kinds(pattern: str, layer_idx: int) -> tuple[str, str]:
+    """Return ``(time_kind, group_kind)`` for one encoder block.
 
-    ``V = K + RMSNorm(memory)``. ``memory`` has shape ``(num_heads, d_kv)`` and is
-    broadcast over the batch and the sequence. There is no KV cache and no token id.
-    A sigmoid gate, taken from the query projection, multiplies the attention output
-    before ``o_proj``.
+    ``alternate`` puts softmax attention and ReLU attention in the same block, on
+    opposite axes, and swaps the assignment on the next block. An even depth then
+    gives each axis the same number of both heads, so both the time mask and the
+    group mask are applied by both mechanisms.
     """
+    if pattern == "mha":
+        return "mha", "mha"
+    if pattern == "relu":
+        return "relu", "relu"
+    if pattern != "alternate":
+        raise ValueError(
+            f"attn_pattern must be 'mha', 'relu', or 'alternate', found {pattern!r}."
+        )
+    if layer_idx % 2 == 0:
+        return "mha", "relu"
+    return "relu", "mha"
+
+
+class _QKVAttention(nn.Module):
+    """
+    Bidirectional QKV attention with an optional sigmoid gate.
+
+    The additive ``mask`` is the same tensor the encoder already builds. On the
+    time axis it is ``(batch, 1, 1, time)``. On the group axis, after the
+    batch/time transpose, it is ``(time, 1, batch, batch)``. Both broadcast over
+    heads and are added to the scores before the activation.
+    """
+
+    uses_softmax = True
 
     def __init__(self, config: TFSpecFormerConfig, use_rope: bool = True) -> None:
         super().__init__()
@@ -85,9 +108,8 @@ class MemoryAttention(nn.Module):
 
         self.q = nn.Linear(config.d_model, q_features, bias=False)
         self.k = nn.Linear(config.d_model, self.inner_dim, bias=False)
+        self.v = nn.Linear(config.d_model, self.inner_dim, bias=False)
         self.o = nn.Linear(self.inner_dim, config.d_model, bias=False)
-        self.memory = nn.Parameter(torch.zeros(self.num_heads, self.head_dim))
-        self.m_norm = RMSNorm(self.head_dim, eps=config.layer_norm_epsilon)
         if self.qk_norm:
             self.q_norm = RMSNorm(self.head_dim, eps=config.layer_norm_epsilon)
             self.k_norm = RMSNorm(self.head_dim, eps=config.layer_norm_epsilon)
@@ -101,6 +123,12 @@ class MemoryAttention(nn.Module):
         query = self.q(hidden_states)
         key = rearrange(
             self.k(hidden_states),
+            "b s (h d) -> b h s d",
+            h=self.num_heads,
+            d=self.head_dim,
+        )
+        value = rearrange(
+            self.v(hidden_states),
             "b s (h d) -> b h s d",
             h=self.num_heads,
             d=self.head_dim,
@@ -120,13 +148,57 @@ class MemoryAttention(nn.Module):
             query = rearrange(
                 query, "b s (h d) -> b h s d", h=self.num_heads, d=self.head_dim
             )
-
-        memory = self.m_norm(self.memory).to(dtype=key.dtype)
-        value = key + memory[None, :, None, :]
         if self.qk_norm:
             query = self.q_norm(query)
             key = self.k_norm(key)
         return query, key, value, gate
+
+    def _attend(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        mask: torch.Tensor,
+        eager: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        raise NotImplementedError
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        mask: torch.Tensor,
+        position_ids: torch.Tensor | None = None,
+        output_attentions: bool = False,
+    ) -> AttentionOutput:
+        query, key, value, gate = self._project(hidden_states)
+        if self.use_rope:
+            if position_ids is None:
+                raise ValueError("position_ids are required when use_rope=True.")
+            query, key = self.rope(query, key, position_ids)
+
+        implementation = getattr(self.config, "_attn_implementation", None) or "sdpa"
+        eager = output_attentions or implementation == "eager" or not self.uses_softmax
+        attended, weights = self._attend(query, key, value, mask, eager=eager)
+        # A fully masked query has no legal keys. Zero that row instead of letting NaN spread.
+        attended = torch.where(
+            torch.isfinite(attended), attended, torch.zeros_like(attended)
+        )
+        if weights is not None:
+            weights = torch.where(
+                torch.isfinite(weights), weights, torch.zeros_like(weights)
+            )
+        if gate is not None:
+            attended = attended * torch.sigmoid(gate)
+        hidden = self.o(rearrange(attended, "b h s d -> b s (h d)"))
+        return AttentionOutput(
+            hidden_states=hidden, attn_weights=weights if output_attentions else None
+        )
+
+
+class MultiHeadAttention(_QKVAttention):
+    """Softmax attention with separate Q, K, and V projections."""
+
+    uses_softmax = True
 
     def _attend(
         self,
@@ -154,43 +226,51 @@ class MemoryAttention(nn.Module):
         )
         return output, None
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        mask: torch.Tensor,
-        position_ids: torch.Tensor | None = None,
-        output_attentions: bool = False,
-    ) -> AttentionOutput:
-        query, key, value, gate = self._project(hidden_states)
-        if self.use_rope:
-            if position_ids is None:
-                raise ValueError("position_ids are required when use_rope=True.")
-            query, key = self.rope(query, key, position_ids)
 
-        implementation = getattr(self.config, "_attn_implementation", None) or "sdpa"
-        eager = output_attentions or implementation == "eager"
-        attended, weights = self._attend(query, key, value, mask, eager=eager)
-        # A fully padded group has no legal keys. Zero that row instead of letting NaN spread.
-        attended = torch.where(
-            torch.isfinite(attended), attended, torch.zeros_like(attended)
-        )
-        if weights is not None:
-            weights = torch.where(
-                torch.isfinite(weights), weights, torch.zeros_like(weights)
-            )
-        if gate is not None:
-            attended = attended * torch.sigmoid(gate)
-        hidden = self.o(rearrange(attended, "b h s d -> b s (h d)"))
-        return AttentionOutput(
-            hidden_states=hidden, attn_weights=weights if output_attentions else None
-        )
+class ReLUAttention(_QKVAttention):
+    """
+    The same QKV attention with ``relu`` in place of ``softmax``.
+
+    Projections stay linear. Masked scores are large and negative, so ReLU sets
+    those weights to zero for both the broadcast time mask and the pairwise
+    group mask. There is no convolution and no sequence-wide feature-map sum.
+    """
+
+    uses_softmax = False
+
+    def _attend(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        mask: torch.Tensor,
+        eager: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        del eager
+        dropout = self.dropout_rate if self.training else 0.0
+        scores = torch.matmul(query, key.transpose(-1, -2)) * self.scale
+        scores = scores + mask
+        weights = torch.relu(scores)
+        weights = nn.functional.dropout(weights, p=dropout, training=self.training)
+        return torch.matmul(weights, value), weights
+
+
+def build_attention(
+    config: TFSpecFormerConfig, *, use_rope: bool, kind: str
+) -> _QKVAttention:
+    if kind == "mha":
+        return MultiHeadAttention(config, use_rope=use_rope)
+    if kind == "relu":
+        return ReLUAttention(config, use_rope=use_rope)
+    raise ValueError(f"attention kind must be 'mha' or 'relu', found {kind!r}.")
 
 
 class TimeSelfAttention(nn.Module):
-    def __init__(self, config: TFSpecFormerConfig) -> None:
+    def __init__(self, config: TFSpecFormerConfig, kind: str) -> None:
         super().__init__()
+        self.kind = kind
         self.norm = RMSNorm(config.d_model, eps=config.layer_norm_epsilon)
-        self.attn = MemoryAttention(config, use_rope=True)
+        self.attn = build_attention(config, use_rope=True, kind=kind)
         self.dropout = nn.Dropout(config.dropout_rate)
 
     def forward(
@@ -213,10 +293,11 @@ class TimeSelfAttention(nn.Module):
 class GroupSelfAttention(nn.Module):
     """Attention across variates that share a time index. No RoPE: channels have no order."""
 
-    def __init__(self, config: TFSpecFormerConfig) -> None:
+    def __init__(self, config: TFSpecFormerConfig, kind: str) -> None:
         super().__init__()
+        self.kind = kind
         self.norm = RMSNorm(config.d_model, eps=config.layer_norm_epsilon)
-        self.attn = MemoryAttention(config, use_rope=False)
+        self.attn = build_attention(config, use_rope=False, kind=kind)
         self.dropout = nn.Dropout(config.dropout_rate)
 
     def forward(
