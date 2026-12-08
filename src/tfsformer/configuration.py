@@ -255,7 +255,7 @@ class TFSpecFormerTrainingConfig(object):
         eval_output_patches: int = 4,
         report_to: str = "swanlab",
         swanlab_project: str = "TFSpecFormer",
-        swanlab_mode: str = "cloud",
+        swanlab_mode: str = "online",
         checkpoint_path: str = "./checkpoints",
     ) -> None:
         self.batch_size = batch_size
@@ -305,6 +305,13 @@ class TFSpecFormerTrainingConfig(object):
         self.eval_output_patches = eval_output_patches
         self.report_to = report_to
         self.swanlab_project = swanlab_project
+        if swanlab_mode == "cloud":
+            swanlab_mode = "online"
+        if swanlab_mode not in {"online", "local", "offline", "disabled"}:
+            raise ValueError(
+                "swanlab_mode must be online, local, offline, or disabled, "
+                f"found {swanlab_mode!r}."
+            )
         self.swanlab_mode = swanlab_mode
 
     def to_dict(self) -> Dict:

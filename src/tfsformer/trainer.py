@@ -173,15 +173,27 @@ class TFSpecFormerPreTrainer(object):
             return
         import swanlab
 
-        swanlab.init(
-            project=self.training_config.swanlab_project,
-            experiment_name=self.run_name,
-            config={
+        config = self.training_config
+        experiment_name = getattr(config, "swanlab_name", None) or self.run_name
+        init_kwargs = {
+            "project": config.swanlab_project,
+            "experiment_name": experiment_name,
+            "config": {
                 "model": self.model_config.to_dict(),
-                "training": self.training_config.to_dict(),
+                "training": config.to_dict(),
             },
-            mode=self.training_config.swanlab_mode,
-        )
+            "mode": config.swanlab_mode,
+        }
+        workspace = getattr(config, "swanlab_workspace", None)
+        log_dir = getattr(config, "swanlab_log_dir", None)
+        tags = getattr(config, "swanlab_tags", None)
+        if workspace:
+            init_kwargs["workspace"] = workspace
+        if log_dir:
+            init_kwargs["log_dir"] = log_dir
+        if tags:
+            init_kwargs["tags"] = list(tags)
+        swanlab.init(**init_kwargs)
         self._swanlab = swanlab
 
     def _log(self, step: int, metrics: dict) -> None:

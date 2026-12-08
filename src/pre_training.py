@@ -22,6 +22,21 @@ def main() -> None:
     parser.add_argument("--model-params-only", action="store_true")
     parser.add_argument("--num-training-steps", type=int, default=None)
     parser.add_argument("--num-test-steps", type=int, default=None)
+    parser.add_argument("--report-to", default=None, choices=["swanlab", "none"])
+    parser.add_argument("--swanlab-project", default=None)
+    parser.add_argument("--swanlab-workspace", default=None)
+    parser.add_argument(
+        "--swanlab-mode",
+        default=None,
+        choices=["online", "local", "offline", "disabled"],
+    )
+    parser.add_argument("--swanlab-log-dir", default=None)
+    parser.add_argument("--swanlab-name", default=None)
+    parser.add_argument(
+        "--swanlab-tags",
+        default=None,
+        help="Comma-separated SwanLab tags.",
+    )
     args = parser.parse_args()
 
     training_config = TFSpecFormerTrainingConfig()
@@ -36,6 +51,22 @@ def main() -> None:
         training_config.num_training_steps = args.num_training_steps
     if args.num_test_steps is not None:
         training_config.num_test_steps = args.num_test_steps
+    if args.report_to is not None:
+        training_config.report_to = args.report_to
+    if args.swanlab_project is not None:
+        training_config.swanlab_project = args.swanlab_project
+    if args.swanlab_workspace:
+        training_config.swanlab_workspace = args.swanlab_workspace
+    if args.swanlab_mode is not None:
+        training_config.swanlab_mode = args.swanlab_mode
+    if args.swanlab_log_dir:
+        training_config.swanlab_log_dir = args.swanlab_log_dir
+    if args.swanlab_name:
+        training_config.swanlab_name = args.swanlab_name
+    if args.swanlab_tags:
+        training_config.swanlab_tags = [
+            tag.strip() for tag in args.swanlab_tags.split(",") if tag.strip()
+        ]
 
     model_config = TFSpecFormerConfig.from_size(args.size)
     accelerator = Accelerator(

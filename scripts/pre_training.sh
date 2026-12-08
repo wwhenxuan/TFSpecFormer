@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Pretrain TFSpecFormer. Edit the variables below, then run:
+#   bash scripts/pre_training.sh
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+# How many GPUs to use on this machine.
+NUM_GPUS=1
+# Which cards, for example "0,1". Leave empty to use the first NUM_GPUS cards.
+GPU_IDS=""
+
+# tiny, small, base, or large.
+SIZE="base"
+
+# Previous checkpoint to load. Leave empty to train from scratch.
+# Weights only: the checkpoint directory, or its pretrained/ subdirectory.
+# Full state: the checkpoint directory that Accelerate saved.
+RESUME=""
+# 1: load only the pretrained weights and start a new optimizer.
+# 0: restore the optimizer, scheduler, and step as well.
+# This switch applies only when RESUME is set.
+MODEL_PARAMS_ONLY=1
+
+# New checkpoints and forecast plots are written under this directory.
+CHECKPOINT_PATH="./checkpoints"
+
+# swanlab writes metrics to the cloud. none turns logging off.
+REPORT_TO="swanlab"
+SWANLAB_PROJECT="TFSpecFormer"
+# Leave empty to use the current SwanLab user.
+SWANLAB_WORKSPACE=""
+# online syncs to the cloud. local and offline stay on disk. disabled records nothing.
+SWANLAB_MODE="online"
+# Leave empty to use SwanLab's default ./swanlog directory.
+SWANLAB_LOG_DIR=""
+# Leave empty to name the experiment after this run's checkpoint folder.
+SWANLAB_NAME=""
+# Comma-separated tags, for example "pretrain,base".
+SWANLAB_TAGS=""
+
+if [[ "$NUM_GPUS" -lt 1 ]]; then
+  echo "NUM_GPUS must be at least 1." >&2
+  exit 1
+fi
+if [[ "$MODEL_PARAMS_ONLY" != "0" && "$MODEL_PARAMS_ONLY" != "1" ]]; then
+  echo "MODEL_PARAMS_ONLY must be 0 or 1." >&2
+  exit 1
+fi
+if [[ -n "$GPU_IDS" ]]; then
+  IFS=',' read -r -a gpu_ids <<< "$GPU_IDS"
+  if [[ "${#gpu_ids[@]}" -ne "$NUM_GPUS" ]]; then
+    echo "GPU_IDS has ${#gpu_ids[@]} entries, but NUM_GPUS is ${NUM_GPUS}." >&2
+    exit 1
+  fi
+fi
+if [[ -n "$RESUME" && ! -d "$RESUME" ]]; then
+  echo "RESUME is not a directory: ${RESUME}" >&2
+  exit 1
+fi
+
+launch=(
+  accelerate launch
+  --num_processes "$NUM_GPUS"
+  --mixed_precision fp16
+)
+if [[ "$NUM_GPUS" -gt 1 ]]; then
+  launch+=(--multi_gpu)
+fi
+if [[ -n "$GPU_IDS" ]]; then
+  launch+=(--gpu_ids "$GPU_IDS")
+fi
+
+args=(
+  src/pre_training.py
+  --size "$SIZE"
+  --checkpoint-path "$CHECKPOINT_PATH"
+  --report-to "$REPORT_TO"
+  --swanlab-project "$SWANLAB_PROJECT"
+  --swanlab-mode "$SWANLAB_MODE"
+)
+if [[ -n "$SWANLAB_WORKSPACE" ]]; then
+  args+=(--swanlab-workspace "$SWANLAB_WORKSPACE")
+fi
+if [[ -n "$SWANLAB_LOG_DIR" ]]; then
+  args+=(--swanlab-log-dir "$SWANLAB_LOG_DIR")
+fi
+if [[ -n "$SWANLAB_NAME" ]]; then
+  args+=(--swanlab-name "$SWANLAB_NAME")
+fi
+if [[ -n "$SWANLAB_TAGS" ]]; then
+  args+=(--swanlab-tags "$SWANLAB_TAGS")
+fi
+if [[ -n "$RESUME" ]]; then
+  args+=(--resume "$RESUME")
+  if [[ "$MODEL_PARAMS_ONLY" == "1" ]]; then
+    args+=(--model-params-only)
+  fi
+fi
+
+if [[ -z "$RESUME" ]]; then
+  echo "Training ${SIZE} from scratch on ${NUM_GPUS} GPU(s)."
+elif [[ "$MODEL_PARAMS_ONLY" == "1" ]]; then
+  echo "Training ${SIZE} on ${NUM_GPUS} GPU(s), loading weights only from ${RESUME}."
+else
+  echo "Training ${SIZE} on ${NUM_GPUS} GPU(s), restoring the full state from ${RESUME}."
+fi
+echo "Logging: ${REPORT_TO} project=${SWANLAB_PROJECT} mode=${SWANLAB_MODE}"
+
+"${launch[@]}" "${args[@]}"
