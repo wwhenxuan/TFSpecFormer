@@ -3,7 +3,7 @@ from tfsformer.configuration import (
     TFSpecFormerForecastingConfig,
     TFSpecFormerTrainingConfig,
 )
-from tfsformer.dataset import TFSpecFormerDataset
+from tfsformer.dataset import TFSpecFormerDataset, TFSpecFormerPretrainEvalDataset
 from tfsformer.modeling import TFSpecFormerModel
 from tfsformer.trainer import TFSpecFormerPreTrainer
 
@@ -12,6 +12,7 @@ __all__ = [
     "TFSpecFormerForecastingConfig",
     "TFSpecFormerTrainingConfig",
     "TFSpecFormerDataset",
+    "TFSpecFormerPretrainEvalDataset",
     "TFSpecFormerModel",
     "TFSpecFormerPreTrainer",
 ]

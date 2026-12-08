@@ -18,7 +18,14 @@ class TrainerSmokeTest(unittest.TestCase):
         torch.manual_seed(0)
         with tempfile.TemporaryDirectory() as temp_dir:
             training = tiny_training(
-                checkpoint_path=temp_dir, batch_size=2, test_batch_size=2
+                checkpoint_path=temp_dir,
+                batch_size=2,
+                test_batch_size=2,
+                eval_time_contexts=[16],
+                eval_horizons=[8],
+                eval_random_lengths=[16],
+                eval_frequency_channels=1,
+                eval_frequency_time=32,
             )
             inputs = [{"target": torch.randn(2, 64)}]
             accelerator = Accelerator(

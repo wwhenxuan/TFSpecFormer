@@ -9,7 +9,7 @@ import torch
 from matplotlib import pyplot as plt
 from torch import nn
 
-from tfsformer.configuration import MASK_MODES
+_PATCH_MASK_MODES = ("future", "random", "group", "staggered")
 
 
 class Patch(nn.Module):
@@ -177,7 +177,7 @@ def sample_patch_mask(
     ``True`` means the patch is hidden from the model. Spans stay contiguous and do
     not touch, so two spans cannot merge into a longer one.
     """
-    if mode not in MASK_MODES:
+    if mode not in _PATCH_MASK_MODES:
         raise ValueError(f"Unknown mask mode {mode!r}.")
     if num_channels < 1 or num_patches < 1:
         raise ValueError("num_channels and num_patches must be positive.")

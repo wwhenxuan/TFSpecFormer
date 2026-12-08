@@ -12,7 +12,7 @@ class DatasetMode(str, Enum):
     TEST = "test"
 
 
-MASK_MODES = ("future", "random", "group", "staggered")
+MASK_MODES = ("random", "time", "frequency")
 
 # Width and depth presets used to check scaling. d_model == num_heads * d_kv.
 # ``attn_layers`` is 0-based. Listed layers are 1-based:
@@ -58,7 +58,7 @@ class TFSpecFormerForecastingConfig(object):
 
     def __init__(
         self,
-        context_length: int = 1024,
+        context_length: int = 2048,
         input_patch_size: int = 16,
         input_patch_stride: int = 16,
         output_patch_size: int = 16,
@@ -241,7 +241,14 @@ class TFSpecFormerTrainingConfig(object):
         num_warmup_steps: int = 1280,
         anneal_strategy: str = "cos",
         mask_mode_probs: Optional[Dict[str, float]] = None,
-        mask_ratio: float = 0.25,
+        mask_ratio: float = 0.35,
+        data_paths: Optional[List[str]] = None,
+        eval_data_path: str = "data/eval_datasets",
+        eval_time_contexts: Optional[List[int]] = None,
+        eval_horizons: Optional[List[int]] = None,
+        eval_random_lengths: Optional[List[int]] = None,
+        eval_frequency_channels: int = 8,
+        eval_frequency_time: int = 1024,
         min_span_patches: int = 1,
         max_span_patches: int = 4,
         max_mask_spans: int = 4,
@@ -250,7 +257,6 @@ class TFSpecFormerTrainingConfig(object):
         swanlab_project: str = "TFSpecFormer",
         swanlab_mode: str = "cloud",
         checkpoint_path: str = "./checkpoints",
-        data_path: str = "data/Large-Spectrum-Prediction-Dataset-split/train",
     ) -> None:
         self.batch_size = batch_size
         self.shuffle = shuffle
@@ -269,14 +275,18 @@ class TFSpecFormerTrainingConfig(object):
         self.num_training_steps = num_training_steps
         self.num_test_steps = num_test_steps
         self.checkpoint_path = checkpoint_path
-        self.data_path = data_path
+        self.data_paths = list(data_paths or ["data/ElectroSense", "data/time_series"])
+        self.data_path = self.data_paths[0]
+        self.eval_data_path = eval_data_path
         self.train_data_class = "all"
-        self.eval_context_lengths = [128, 192, 256, 336, 512]
+        self.eval_time_contexts = list(eval_time_contexts or [512, 768, 1024])
+        self.eval_horizons = list(eval_horizons or [16, 32, 64, 128, 256])
+        self.eval_random_lengths = list(eval_random_lengths or [512, 768, 1024, 1280])
+        self.eval_frequency_channels = eval_frequency_channels
+        self.eval_frequency_time = eval_frequency_time
+        self.eval_context_lengths = list(self.eval_time_contexts)
 
-        probs = dict(
-            mask_mode_probs
-            or {"future": 0.4, "random": 0.2, "group": 0.2, "staggered": 0.2}
-        )
+        probs = dict(mask_mode_probs or {"random": 0.6, "time": 0.3, "frequency": 0.1})
         missing = set(MASK_MODES) - set(probs)
         unknown = set(probs) - set(MASK_MODES)
         if missing or unknown:

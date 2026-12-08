@@ -9,6 +9,7 @@ from tfsformer.configuration import (
     MASK_MODES,
     MODEL_SIZES,
     TFSpecFormerConfig,
+    TFSpecFormerForecastingConfig,
     TFSpecFormerTrainingConfig,
 )
 
@@ -67,7 +68,14 @@ class ConfigTest(unittest.TestCase):
         config = TFSpecFormerTrainingConfig()
         self.assertEqual(set(config.mask_mode_probs), set(MASK_MODES))
         self.assertAlmostEqual(sum(config.mask_mode_probs.values()), 1.0)
-        self.assertEqual(config.mask_ratio, 0.25)
+        self.assertEqual(config.mask_mode_probs["random"], 0.6)
+        self.assertEqual(config.mask_mode_probs["time"], 0.3)
+        self.assertEqual(config.mask_mode_probs["frequency"], 0.1)
+        self.assertEqual(config.mask_ratio, 0.35)
+        self.assertEqual(config.data_paths, ["data/ElectroSense", "data/time_series"])
+        self.assertEqual(config.eval_data_path, "data/eval_datasets")
+        self.assertEqual(config.eval_horizons, [16, 32, 64, 128, 256])
+        self.assertEqual(TFSpecFormerForecastingConfig().context_length, 2048)
         self.assertEqual(config.eval_output_patches, 4)
         self.assertEqual(config.report_to, "swanlab")
         with self.assertRaises(ValueError):

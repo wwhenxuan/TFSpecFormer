@@ -1,4 +1,6 @@
+import math
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -9,7 +11,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tests.support import tiny_training
 from tfsformer.configuration import TFSpecFormerForecastingConfig
-from tfsformer.dataset import TFSpecFormerDataset
+from tfsformer.dataset import (
+    TFSpecFormerDataset,
+    TFSpecFormerPretrainEvalDataset,
+    find_dataset_dirs,
+    frequency_hidden,
+    load_spectra,
+    resolve_mask_mode,
+    series_from_record,
+    stack_dataset,
+    take_contiguous,
+    time_hidden,
+)
 from tfsformer.utils import hidden_runs, sample_patch_mask
 
 
@@ -95,69 +108,226 @@ class MaskSamplerTest(unittest.TestCase):
         self.assertTrue(np.array_equal(staggered[0], staggered[2]))
 
 
-class DatasetMaskTest(unittest.TestCase):
+def _block_in_source(block: torch.Tensor, source: torch.Tensor) -> bool:
+    channels, length = block.shape
+    for start_channel in range(source.shape[0] - channels + 1):
+        for start_time in range(source.shape[1] - length + 1):
+            if torch.equal(
+                block,
+                source[
+                    start_channel : start_channel + channels,
+                    start_time : start_time + length,
+                ],
+            ):
+                return True
+    return False
+
+
+class SpectrumBatchTest(unittest.TestCase):
     def setUp(self):
-        self.series = torch.randn(4, 160)
         self.forecasting = forecasting()
 
-    def _batch(self, mode, batch_size=4):
-        training = tiny_training(batch_size=batch_size, test_batch_size=batch_size)
+    def test_targets_record_is_transposed_to_frequency_time(self):
+        stored = np.arange(6 * 4, dtype=np.float32).reshape(6, 4)
+        series = series_from_record(
+            {"targets": stored, "info": {"n_time": 6, "n_freq": 4}}
+        )
+        self.assertEqual(tuple(series.shape), (4, 6))
+        self.assertTrue(
+            torch.equal(series, torch.from_numpy(np.ascontiguousarray(stored.T)))
+        )
+        univariate = series_from_record({"target": torch.arange(5)})
+        self.assertEqual(tuple(univariate.shape), (1, 5))
+
+    def test_nested_targets_load_and_skip_empty_time_series(self):
+        stored = np.arange(5 * 3, dtype=np.float32).reshape(5, 3)
+        from datasets import Dataset
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            session = root / "ElectroSense" / "Rapallo" / "Sep_1"
+            session.mkdir(parents=True)
+            Dataset.from_dict({"targets": [stored.tolist()]}).save_to_disk(str(session))
+            (root / "time_series").mkdir()
+            self.assertEqual(
+                find_dataset_dirs(str(root / "ElectroSense")), [str(session)]
+            )
+            self.assertEqual(
+                load_spectra([str(root / "missing"), str(root / "time_series")]), []
+            )
+            loaded = load_spectra(
+                [str(root / "ElectroSense"), str(root / "time_series")]
+            )
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(tuple(loaded[0].shape), (3, 5))
+        self.assertTrue(
+            torch.equal(loaded[0], torch.from_numpy(np.ascontiguousarray(stored.T)))
+        )
+
+    def test_eval_rows_stack_in_id_order(self):
+        from datasets import Dataset
+
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp) / "Site"
+            Dataset.from_dict(
+                {
+                    "target": [[0.0, 1.0, 2.0, 3.0], [4.0, 5.0, 6.0, 7.0]],
+                    "id": ["Site_1", "Site_0"],
+                    "dataset": ["Site", "Site"],
+                }
+            ).save_to_disk(str(folder))
+            name, spectrum = stack_dataset(str(folder))
+        self.assertEqual(name, "Site")
+        self.assertTrue(torch.equal(spectrum[0], torch.tensor([4.0, 5.0, 6.0, 7.0])))
+        self.assertTrue(torch.equal(spectrum[1], torch.tensor([0.0, 1.0, 2.0, 3.0])))
+
+    def test_contiguous_slice_keeps_frequency_order(self):
+        source = torch.arange(12 * 160, dtype=torch.float32).reshape(12, 160)
+        block = take_contiguous(source, 5, np.random.default_rng(1))
+        self.assertLessEqual(block.shape[0], 5)
+        self.assertTrue(_block_in_source(block, source))
+
+        narrow = torch.arange(4 * 160, dtype=torch.float32).reshape(4, 160)
+        training = tiny_training(batch_size=10, mask_ratio=0.35)
         dataset = TFSpecFormerDataset(
-            [{"target": self.series}],
+            [{"target": narrow}],
             self.forecasting,
             training,
             mode="train",
             seed=0,
-            forced_mode=mode,
-        )
-        return dataset.sample_batch()
-
-    def test_future_validation_window_keeps_a_visible_prefix(self):
-        training = tiny_training()
-        dataset = TFSpecFormerDataset(
-            [{"target": self.series}],
-            self.forecasting,
-            training,
-            mode="validation",
-            seed=0,
+            forced_mode="random",
         )
         batch = dataset.sample_batch()
-        mask = batch["input_mask"]
-        self.assertEqual(tuple(batch["values"].shape), tuple(mask.shape))
-        self.assertTrue(torch.all(mask[:, :-32] == 1))
-        self.assertTrue(torch.all(mask[:, -32:] == 0))
-        self.assertTrue(torch.equal(mask[0], mask[1]))
-        self.assertGreaterEqual(int(mask[0].sum()), 32)
-        self.assertEqual(batch["group_ids"].tolist(), [0, 0, 0, 0])
+        self.assertEqual(batch["values"].shape[0], 10)
+        ids = batch["group_ids"].tolist()
+        self.assertEqual(ids, sorted(ids))
+        previous = -1
+        seen = set()
+        for group_id in ids:
+            if group_id != previous:
+                self.assertEqual(group_id, previous + 1)
+                self.assertNotIn(group_id, seen)
+                seen.add(group_id)
+                previous = group_id
+        self.assertGreaterEqual(len(seen), 3)
+        for group_id in seen:
+            rows = batch["values"][batch["group_ids"] == group_id]
+            finite = torch.isfinite(rows[0])
+            self.assertTrue(torch.equal(torch.isfinite(rows), finite.expand_as(rows)))
+            self.assertTrue(_block_in_source(rows[:, finite], narrow))
 
-    def test_group_and_staggered_batches_follow_their_patterns(self):
-        group = self._batch("group")
-        self.assertTrue(torch.equal(group["input_mask"][0], group["input_mask"][-1]))
-        self.assertGreaterEqual(int(group["input_mask"][0].sum()), 32)
-        self.assertTrue(torch.any(group["input_mask"][0] == 0))
+    def test_random_time_and_frequency_masks_follow_the_ratios(self):
+        probs = {"random": 0.6, "time": 0.3, "frequency": 0.1}
+        rng = np.random.default_rng(0)
+        fallback = [resolve_mask_mode("frequency", 4, rng, probs) for _ in range(20)]
+        self.assertTrue(set(fallback) <= {"random", "time"})
 
-        staggered = self._batch("staggered")
-        self.assertFalse(
-            torch.equal(staggered["input_mask"][0], staggered["input_mask"][1])
-        )
-        self.assertGreaterEqual(int(staggered["input_mask"].sum(dim=-1).min()), 32)
-
-    def test_two_draws_get_different_group_ids(self):
-        batch = self._batch("future", batch_size=8)
-        self.assertEqual(batch["group_ids"].tolist(), [0, 0, 0, 0, 1, 1, 1, 1])
-
-    def test_univariate_target_is_one_channel(self):
-        training = tiny_training(batch_size=1, test_batch_size=1)
+        training = tiny_training(batch_size=4, mask_ratio=0.35)
+        source = torch.arange(4 * 160, dtype=torch.float32).reshape(4, 160)
         dataset = TFSpecFormerDataset(
-            [{"target": torch.randn(160)}],
+            [{"target": source}],
             self.forecasting,
             training,
-            mode="validation",
-            seed=0,
+            seed=1,
+            forced_mode="random",
         )
         batch = dataset.sample_batch()
-        self.assertEqual(batch["values"].shape[0], 1)
+        patch = self.forecasting.input_patch_size
+        for row in range(batch["values"].shape[0]):
+            real = torch.isfinite(batch["values"][row])
+            hidden_steps = int(((batch["input_mask"][row] == 0) & real).sum())
+            patches = int(real.sum()) // patch
+            self.assertEqual(hidden_steps % patch, 0)
+            self.assertEqual(hidden_steps // patch, int(round(0.35 * patches)))
+            self.assertGreaterEqual(patches - hidden_steps // patch, 1)
+
+        training = tiny_training(batch_size=1, mask_ratio=0.35)
+        dataset = TFSpecFormerDataset(
+            [{"target": torch.arange(160, dtype=torch.float32)}],
+            self.forecasting,
+            training,
+            seed=2,
+            forced_mode="time",
+        )
+        batch = dataset.sample_batch()
+        real = torch.isfinite(batch["values"][0])
+        segment = batch["input_mask"][0, real]
+        hidden = 0
+        while hidden < segment.numel() and segment[-(hidden + 1)] == 0:
+            hidden += 1
+        patches = int(segment.numel()) // patch
+        hidden_patches = hidden // patch
+        self.assertEqual(hidden % patch, 0)
+        self.assertGreaterEqual(hidden_patches, 1)
+        self.assertLessEqual(hidden_patches, min(2, int(math.floor(0.4 * patches))))
+        self.assertTrue(torch.all(segment[:-hidden] == 1))
+        self.assertGreaterEqual(segment.numel() - hidden, 32)
         self.assertEqual(batch["group_ids"].tolist(), [0])
+
+        pure = np.zeros(10, dtype=bool)
+        pure[-3:] = True
+        for seed in range(20):
+            hidden_tokens = time_hidden(8, 10, 3, np.random.default_rng(seed))
+            covariate = 0
+            for row in hidden_tokens:
+                if np.array_equal(row, pure):
+                    continue
+                covariate += 1
+                self.assertLessEqual(int(row.sum()), int(round(0.25 * 10)))
+            self.assertLessEqual(covariate, 2)
+
+        hidden_channels = frequency_hidden(8, 5, 0.25, np.random.default_rng(0))
+        wiped = hidden_channels.all(axis=1)
+        kept = ~hidden_channels.any(axis=1)
+        self.assertEqual(int(wiped.sum()), 2)
+        self.assertEqual(int(kept.sum()), 6)
+        self.assertTrue(np.all(wiped | kept))
+
+    def test_eval_windows_place_time_frequency_and_random_masks(self):
+        spectrum = torch.arange(12 * 96, dtype=torch.float32).reshape(12, 96)
+        dataset = TFSpecFormerPretrainEvalDataset(
+            [("toy", spectrum)],
+            patch_size=16,
+            batch_size=6,
+            time_contexts=(32,),
+            horizons=(16,),
+            random_lengths=(32,),
+            frequency_channels=8,
+            frequency_time=32,
+        )
+        batches = list(dataset)
+        again = list(dataset)
+        time_batches = [batch for batch in batches if batch["task"] == "time"]
+        frequency_batches = [batch for batch in batches if batch["task"] == "frequency"]
+        random_batches = [batch for batch in batches if batch["task"] == "random"]
+
+        self.assertEqual(len(time_batches), 4)
+        self.assertTrue(torch.equal(time_batches[0]["values"], spectrum[:6, :48]))
+        self.assertTrue(torch.equal(time_batches[1]["values"], spectrum[6:, :48]))
+        self.assertTrue(torch.all(time_batches[0]["input_mask"][:, :-16] == 1))
+        self.assertTrue(torch.all(time_batches[0]["input_mask"][:, -16:] == 0))
+        self.assertEqual(time_batches[0]["group_ids"].tolist(), [0, 0, 0, 0, 0, 0])
+        self.assertEqual(time_batches[0]["dataset"], "toy")
+
+        self.assertEqual(frequency_batches[0]["values"].shape, (9, 32))
+        self.assertTrue(torch.equal(frequency_batches[0]["values"], spectrum[:9, :32]))
+        self.assertTrue(torch.all(frequency_batches[0]["input_mask"][:-1] == 1))
+        self.assertTrue(torch.all(frequency_batches[0]["input_mask"][-1] == 0))
+        self.assertTrue(
+            torch.equal(frequency_batches[4]["values"], spectrum.flip(0)[:9, :32])
+        )
+        self.assertTrue(torch.all(frequency_batches[4]["input_mask"][-1] == 0))
+
+        self.assertEqual(random_batches[0]["values"].shape, (6, 32))
+        self.assertTrue(torch.equal(random_batches[0]["values"], spectrum[:6, :32]))
+        mask = random_batches[0]["input_mask"]
+        for start in range(0, mask.shape[-1], 16):
+            self.assertTrue(
+                torch.all(mask[:, start : start + 16] == mask[:, start : start + 1])
+            )
+        for left, right in zip(batches, again):
+            self.assertTrue(torch.equal(left["input_mask"], right["input_mask"]))
+            self.assertEqual(left["task"], right["task"])
 
 
 if __name__ == "__main__":

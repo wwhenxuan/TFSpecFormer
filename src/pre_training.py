@@ -16,6 +16,7 @@ def main() -> None:
         "--size", default="base", choices=["tiny", "small", "base", "large"]
     )
     parser.add_argument("--data-path", default=None)
+    parser.add_argument("--eval-data-path", default=None)
     parser.add_argument("--checkpoint-path", default=None)
     parser.add_argument("--resume", default=None)
     parser.add_argument("--model-params-only", action="store_true")
@@ -25,7 +26,10 @@ def main() -> None:
 
     training_config = TFSpecFormerTrainingConfig()
     if args.data_path is not None:
+        training_config.data_paths = [args.data_path, "data/time_series"]
         training_config.data_path = args.data_path
+    if args.eval_data_path is not None:
+        training_config.eval_data_path = args.eval_data_path
     if args.checkpoint_path is not None:
         training_config.checkpoint_path = args.checkpoint_path
     if args.num_training_steps is not None:

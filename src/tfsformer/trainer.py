@@ -13,15 +13,39 @@ from tfsformer.configuration import (
     TFSpecFormerConfig,
     TFSpecFormerTrainingConfig,
 )
-from tfsformer.dataset import TFSpecFormerDataset, list_data_dirs, load_spectrum_dataset
+from tfsformer.dataset import (
+    TASK_IDS,
+    TFSpecFormerDataset,
+    TFSpecFormerPretrainEvalDataset,
+    load_spectra,
+)
 from tfsformer.modeling import TFSpecFormerModel
 from tfsformer.utils import count_parameters, plot_forecast_grid
 
-MAX_EVAL_BATCHES = 8
+EVAL_TASKS = tuple(TASK_IDS)
 
 
 def identity_collate(batch):
-    return batch[0]
+    """Return the already packed batch, keeping only tensors Accelerate can slice."""
+    return {key: value for key, value in batch[0].items() if torch.is_tensor(value)}
+
+
+def _supervised_rows(values: torch.Tensor, input_mask: torch.Tensor) -> torch.Tensor:
+    """Count rows that have at least one finite target hidden from the model."""
+    hidden = torch.isfinite(values) & (input_mask <= 0)
+    return hidden.any(dim=-1).sum().float()
+
+
+def _scalar_id(value, size: int) -> int | None:
+    if value is None or size <= 0:
+        return None
+    if torch.is_tensor(value):
+        index = int(value.detach().reshape(-1)[0].item())
+    else:
+        index = int(value)
+    if index < 0 or index >= size:
+        return None
+    return index
 
 
 class TFSpecFormerPreTrainer(object):
@@ -89,37 +113,24 @@ class TFSpecFormerPreTrainer(object):
         )
         return optimizer, scheduler
 
-    def _resolve_inputs(self, path: str, override):
-        if override is not None:
-            return override
-        source = self._source_for_process(path)
-        self.accelerator.print(f"Loading {source}")
-        return load_spectrum_dataset(source)
-
-    def _source_for_process(self, path: str) -> str:
-        directories = list_data_dirs(path)
-        if not directories:
-            raise FileNotFoundError(f"No dataset found at {path}.")
-        return directories[self.accelerator.process_index % len(directories)]
-
-    def _eval_path(self) -> str:
-        data_path = self.training_config.data_path.rstrip(os.sep)
-        if os.path.basename(data_path) == "train":
-            sibling = os.path.join(os.path.dirname(data_path), "test")
-            if list_data_dirs(sibling):
-                return sibling
-        return data_path
+    def _resolve_train_inputs(self):
+        if self.train_inputs is not None:
+            return self.train_inputs
+        paths = self.training_config.data_paths
+        self.accelerator.print(f"Loading spectra from {paths}")
+        spectra = load_spectra(paths)
+        if not spectra:
+            raise FileNotFoundError(f"No spectra found in {paths}.")
+        self.accelerator.print(f"Loaded {len(spectra)} spectra into memory")
+        return spectra
 
     def _build_loaders(self):
-        train_inputs = self._resolve_inputs(
-            self.training_config.data_path, self.train_inputs
+        train_inputs = self._resolve_train_inputs()
+        eval_inputs = (
+            self.eval_inputs
+            if self.eval_inputs is not None
+            else self.training_config.eval_data_path
         )
-        if self.eval_inputs is not None:
-            eval_inputs = self.eval_inputs
-        elif self.train_inputs is not None:
-            eval_inputs = train_inputs
-        else:
-            eval_inputs = self._resolve_inputs(self._eval_path(), None)
         train_dataset = TFSpecFormerDataset(
             train_inputs,
             self.forecasting,
@@ -127,13 +138,21 @@ class TFSpecFormerPreTrainer(object):
             mode=DatasetMode.TRAIN,
             seed=self.accelerator.process_index,
         )
-        eval_dataset = TFSpecFormerDataset(
+        eval_dataset = TFSpecFormerPretrainEvalDataset(
             eval_inputs,
-            self.forecasting,
-            self.training_config,
-            mode=DatasetMode.VALIDATION,
-            seed=10_000 + self.accelerator.process_index,
+            patch_size=self.forecasting.input_patch_size,
+            batch_size=self.training_config.test_batch_size,
+            time_contexts=self.training_config.eval_time_contexts,
+            horizons=self.training_config.eval_horizons,
+            random_lengths=self.training_config.eval_random_lengths,
+            frequency_channels=self.training_config.eval_frequency_channels,
+            frequency_time=self.training_config.eval_frequency_time,
         )
+        self.eval_names = list(eval_dataset.names)
+        if not self.eval_names:
+            self.accelerator.print(
+                f"No eval spectra at {self.training_config.eval_data_path}"
+            )
         workers = self.training_config.num_workers
         train_loader = DataLoader(
             train_dataset,
@@ -201,25 +220,66 @@ class TFSpecFormerPreTrainer(object):
     def _eval_step(self):
         self.model.eval()
         device = self.accelerator.device
+        names = self.eval_names
         total = torch.zeros((), device=device)
         count = torch.zeros((), device=device)
+        task_loss = torch.zeros(len(EVAL_TASKS), device=device)
+        task_count = torch.zeros(len(EVAL_TASKS), device=device)
+        data_loss = torch.zeros(len(names), device=device)
+        data_count = torch.zeros(len(names), device=device)
         preview = None
-        for index, batch in enumerate(self.eval_loader):
-            if index >= MAX_EVAL_BATCHES:
-                break
+        preview_task = None
+        for batch in self.eval_loader:
             outputs = self.model(
                 batch["values"], batch["input_mask"], batch["group_ids"]
             )
-            if outputs.loss is None:
-                continue
-            total = total + outputs.loss.detach()
-            count = count + 1
-            if preview is None:
+            weight = _supervised_rows(batch["values"], batch["input_mask"]).to(device)
+            task_id = _scalar_id(batch.get("task_id"), len(EVAL_TASKS))
+            dataset_id = _scalar_id(batch.get("dataset_id"), len(names))
+            if (
+                preview is None
+                or (preview_task != TASK_IDS["time"] and task_id == TASK_IDS["time"])
+            ) and outputs.quantile_preds is not None:
                 preview = (batch, outputs.quantile_preds.detach())
+                preview_task = task_id
+            if outputs.loss is None or float(weight) <= 0:
+                continue
+            weighted = outputs.loss.detach().float() * weight
+            total = total + weighted
+            count = count + weight
+            if task_id is not None:
+                task_loss[task_id] = task_loss[task_id] + weighted
+                task_count[task_id] = task_count[task_id] + weight
+            if dataset_id is not None:
+                data_loss[dataset_id] = data_loss[dataset_id] + weighted
+                data_count[dataset_id] = data_count[dataset_id] + weight
         total = self.accelerator.reduce(total, reduction="sum")
         count = self.accelerator.reduce(count, reduction="sum")
+        task_loss = self.accelerator.reduce(task_loss, reduction="sum")
+        task_count = self.accelerator.reduce(task_count, reduction="sum")
+        data_loss = self.accelerator.reduce(data_loss, reduction="sum")
+        data_count = self.accelerator.reduce(data_count, reduction="sum")
         self.model.train()
-        return (total / count.clamp(min=1)).item(), preview
+        overall = (total / count.clamp(min=1)).item()
+        metrics = {"mask/all": overall}
+        for index, name in enumerate(EVAL_TASKS):
+            if float(task_count[index]) > 0:
+                metrics[f"mask/{name}"] = (task_loss[index] / task_count[index]).item()
+        for index, name in enumerate(names):
+            if float(data_count[index]) > 0:
+                metrics[f"dataset/{name}"] = (
+                    data_loss[index] / data_count[index]
+                ).item()
+        return overall, metrics, preview
+
+    @torch.no_grad()
+    def _preview_from_batch(self, batch):
+        self.model.eval()
+        outputs = self.model(batch["values"], batch["input_mask"], batch["group_ids"])
+        self.model.train()
+        if outputs.quantile_preds is None:
+            return None
+        return (batch, outputs.quantile_preds.detach())
 
     def _visualize(self, step: int, preview) -> str | None:
         batch, preds = preview
@@ -280,21 +340,30 @@ class TFSpecFormerPreTrainer(object):
             range(1, self.num_training_steps + 1),
             disable=not self.accelerator.is_main_process,
         )
+        self._last_train_batch = None
         for step in progress:
-            loss = self._train_step(next(train_iter))
+            batch = next(train_iter)
+            loss = self._train_step(batch)
             loss_value = self.accelerator.gather(loss).mean().item()
             learning_rate = self.scheduler.get_last_lr()[0]
             if self.accelerator.is_main_process:
                 progress.set_postfix(
                     loss=f"{loss_value:.4f}", lr=f"{learning_rate:.2e}"
                 )
+            self._last_train_batch = batch
             self._log(
-                step, {"train/loss": loss_value, "train/learning_rate": learning_rate}
+                step,
+                {
+                    "step/train_loss": loss_value,
+                    "step/learning_rate": learning_rate,
+                },
             )
 
             if step % self.num_test_steps == 0 or step == self.num_training_steps:
-                eval_loss, preview = self._eval_step()
-                metrics = {"eval/loss": eval_loss}
+                eval_loss, eval_metrics, preview = self._eval_step()
+                if preview is None and self._last_train_batch is not None:
+                    preview = self._preview_from_batch(self._last_train_batch)
+                metrics = {"step/eval_loss": eval_loss, **eval_metrics}
                 if self.accelerator.is_main_process and preview is not None:
                     figure_path = self._visualize(step, preview)
                     if figure_path is not None and self._swanlab is not None:
