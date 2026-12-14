@@ -241,7 +241,8 @@ class TFSpecFormerTrainingConfig(object):
         num_warmup_steps: int = 1280,
         anneal_strategy: str = "cos",
         mask_mode_probs: Optional[Dict[str, float]] = None,
-        mask_ratio: float = 0.35,
+        mask_ratio_min: float = 0.25,
+        mask_ratio_max: float = 0.40,
         data_paths: Optional[List[str]] = None,
         eval_data_path: str = "data/eval_datasets",
         eval_time_contexts: Optional[List[int]] = None,
@@ -298,7 +299,13 @@ class TFSpecFormerTrainingConfig(object):
                 "mask_mode_probs values must be non-negative and sum to a positive number."
             )
         self.mask_mode_probs = probs
-        self.mask_ratio = mask_ratio
+        if not 0.0 <= mask_ratio_min <= mask_ratio_max <= 1.0:
+            raise ValueError(
+                "mask_ratio_min and mask_ratio_max must satisfy "
+                f"0 <= min <= max <= 1, found {mask_ratio_min} and {mask_ratio_max}."
+            )
+        self.mask_ratio_min = mask_ratio_min
+        self.mask_ratio_max = mask_ratio_max
         self.min_span_patches = min_span_patches
         self.max_span_patches = max_span_patches
         self.max_mask_spans = max_mask_spans

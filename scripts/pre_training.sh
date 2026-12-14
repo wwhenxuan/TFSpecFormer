@@ -8,12 +8,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 # How many GPUs to use on this machine.
-NUM_GPUS=1
+NUM_GPUS=4
 # Which cards, for example "0,1". Leave empty to use the first NUM_GPUS cards.
-GPU_IDS=""
+GPU_IDS="0,1,2,3"
 
 # tiny, small, base, or large.
-SIZE="base"
+SIZE="tiny"
 
 # Previous checkpoint to load. Leave empty to train from scratch.
 # Weights only: the checkpoint directory, or its pretrained/ subdirectory.

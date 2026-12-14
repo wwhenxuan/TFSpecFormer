@@ -17,6 +17,7 @@ from tfsformer.dataset import (
     find_dataset_dirs,
     frequency_hidden,
     load_spectra,
+    random_hidden,
     resolve_mask_mode,
     series_from_record,
     stack_dataset,
@@ -188,7 +189,7 @@ class SpectrumBatchTest(unittest.TestCase):
         self.assertTrue(_block_in_source(block, source))
 
         narrow = torch.arange(4 * 160, dtype=torch.float32).reshape(4, 160)
-        training = tiny_training(batch_size=10, mask_ratio=0.35)
+        training = tiny_training(batch_size=10)
         dataset = TFSpecFormerDataset(
             [{"target": narrow}],
             self.forecasting,
@@ -222,7 +223,12 @@ class SpectrumBatchTest(unittest.TestCase):
         fallback = [resolve_mask_mode("frequency", 4, rng, probs) for _ in range(20)]
         self.assertTrue(set(fallback) <= {"random", "time"})
 
-        training = tiny_training(batch_size=4, mask_ratio=0.35)
+        hidden_tokens = random_hidden(10, 100, 0.25, 0.40, np.random.default_rng(0))
+        counts = hidden_tokens.sum(axis=1)
+        self.assertTrue(np.all((counts >= 25) & (counts <= 40)))
+        self.assertGreater(len(set(counts.tolist())), 1)
+
+        training = tiny_training(batch_size=4)
         source = torch.arange(4 * 160, dtype=torch.float32).reshape(4, 160)
         dataset = TFSpecFormerDataset(
             [{"target": source}],
@@ -238,10 +244,14 @@ class SpectrumBatchTest(unittest.TestCase):
             hidden_steps = int(((batch["input_mask"][row] == 0) & real).sum())
             patches = int(real.sum()) // patch
             self.assertEqual(hidden_steps % patch, 0)
-            self.assertEqual(hidden_steps // patch, int(round(0.35 * patches)))
-            self.assertGreaterEqual(patches - hidden_steps // patch, 1)
+            hidden_patches = hidden_steps // patch
+            low = min(int(round(0.25 * patches)), patches - 1)
+            high = min(int(round(0.40 * patches)), patches - 1)
+            self.assertGreaterEqual(hidden_patches, low)
+            self.assertLessEqual(hidden_patches, high)
+            self.assertGreaterEqual(patches - hidden_patches, 1)
 
-        training = tiny_training(batch_size=1, mask_ratio=0.35)
+        training = tiny_training(batch_size=1)
         dataset = TFSpecFormerDataset(
             [{"target": torch.arange(160, dtype=torch.float32)}],
             self.forecasting,

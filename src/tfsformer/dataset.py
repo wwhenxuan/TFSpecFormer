@@ -233,18 +233,31 @@ def resolve_mask_mode(
 
 
 def random_hidden(
-    channels: int, patches: int, ratio: float, rng: np.random.Generator
+    channels: int,
+    patches: int,
+    ratio_min: float,
+    ratio_max: float,
+    rng: np.random.Generator,
 ) -> np.ndarray:
-    """Hide the same fraction of tokens on every channel, independently."""
+    """Hide a random fraction of tokens on each channel.
+
+    Every channel draws its own ratio from ``[ratio_min, ratio_max]``. The hidden
+    positions differ as well. At least one token stays visible when the channel
+    has more than one token.
+    """
     hidden = np.zeros((channels, patches), dtype=bool)
-    n_hide = int(round(ratio * patches))
-    if patches > 1:
-        n_hide = min(max(n_hide, 1), patches - 1)
-    else:
-        n_hide = 1 if ratio > 0 else 0
-    if n_hide <= 0:
-        return hidden
     for row in range(channels):
+        if ratio_max <= ratio_min:
+            ratio = float(ratio_min)
+        else:
+            ratio = float(rng.uniform(ratio_min, ratio_max))
+        n_hide = int(round(ratio * patches))
+        if patches > 1:
+            n_hide = min(max(n_hide, 0), patches - 1)
+        else:
+            n_hide = 1 if ratio > 0 else 0
+        if n_hide <= 0:
+            continue
         picks = rng.choice(patches, size=n_hide, replace=False)
         hidden[row, picks] = True
     return hidden
@@ -337,7 +350,13 @@ def sample_masked_window(
             return None
         total_patches = int(rng.integers(min_patches, max_patches + 1))
         if mode == "random":
-            hidden = random_hidden(channels, total_patches, training.mask_ratio, rng)
+            hidden = random_hidden(
+                channels,
+                total_patches,
+                training.mask_ratio_min,
+                training.mask_ratio_max,
+                rng,
+            )
         elif mode == "frequency":
             hidden = frequency_hidden(channels, total_patches, 0.25, rng)
         else:
