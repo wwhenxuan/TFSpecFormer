@@ -29,7 +29,10 @@ CHECKPOINT_PATH="./checkpoints"
 
 # swanlab writes metrics to the cloud. none turns logging off.
 REPORT_TO="swanlab"
+# API key for this run. Leave empty to use an existing `swanlab login`.
+SWANLAB_API_KEY="RZ79QoiAek7fZPjyxszdX"
 SWANLAB_PROJECT="TFSpecFormer"
+
 # Leave empty to use the current SwanLab user.
 SWANLAB_WORKSPACE=""
 # online syncs to the cloud. local and offline stay on disk. disabled records nothing.
@@ -98,6 +101,10 @@ if [[ -n "$RESUME" ]]; then
   if [[ "$MODEL_PARAMS_ONLY" == "1" ]]; then
     args+=(--model-params-only)
   fi
+fi
+
+if [[ -n "$SWANLAB_API_KEY" ]]; then
+  export SWANLAB_API_KEY
 fi
 
 if [[ -z "$RESUME" ]]; then
