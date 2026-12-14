@@ -227,3 +227,7 @@ checkpoints/
 pretrained_models/
 
 repo/
+
+# the other test python file
+plotting/
+others/

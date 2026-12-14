@@ -7,7 +7,9 @@ row is restored to ``(time, frequency)`` and paired with ``freq_axis``.
 One dataset is written per measurement day and band.
 """
 
+import argparse
 import csv
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -20,9 +22,25 @@ from datasets import Dataset
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from electrosense_to_hf import INFO_TYPE, list_array_1d, list_array_2d
 
-ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "data" / "5G_Xcast_Open_Spectrum_data"
-OUTPUT = ROOT / "data" / "5G_Xcast_hf"
+DATA_ROOT = Path("/data/wwx/TFSpecFormer")
+SOURCE = DATA_ROOT / "5G_Xcast_raw"
+OUTPUT = DATA_ROOT / "5G_Xcast"
+BAND_SUFFIX = re.compile(r"-(\d+)\.mat$")
+
+
+def band_number(path: Path) -> str:
+    """Map ``spectrum_measurements_YYMMDD-6N.mat`` onto bands 1–5.
+
+    ``150126`` stores bands 3–5 in directories named ``63``, ``64``, and ``65``.
+    The suffix on the MAT name is the stable band id: 61 is band 1.
+    """
+    match = BAND_SUFFIX.search(path.name)
+    if match is None:
+        raise ValueError(f"{path.name} has no band suffix.")
+    suffix = int(match.group(1))
+    if not 61 <= suffix <= 65:
+        raise ValueError(f"{path.name} band suffix {suffix} is outside 61–65.")
+    return str(suffix - 60)
 
 
 def matlab_string(handle: h5py.File, ref) -> str:
@@ -72,7 +90,7 @@ def first_csv_power(path: Path, freq_mhz: np.ndarray) -> np.ndarray:
 
 def convert_mat(path: Path) -> tuple[Dataset, dict, float]:
     day = path.parent.parent.name
-    band = path.parent.name
+    band = band_number(path)
     with h5py.File(path, "r") as handle:
         freq_mhz = np.array(handle["freq_axis"]).ravel().astype(np.float64)
         time = np.array(handle["all_time"]).ravel()
@@ -85,8 +103,11 @@ def convert_mat(path: Path) -> tuple[Dataset, dict, float]:
             raise ValueError(f"{path.name} all_time length {time.size} != {n_time}.")
         if not np.all(np.diff(freq_mhz) > 0):
             raise ValueError(f"{path.name} frequency axis is not increasing.")
-        if not np.all(np.diff(time) > 0):
-            raise ValueError(f"{path.name} sweep time is not increasing.")
+        # 170126 has one datenum jump and 180125 freezes its clock. Those
+        # fields are not sweep order. Order is the HDF5 column order, checked
+        # against the first CSV below.
+        if time.size > 1 and not np.all(np.diff(time) > 0):
+            print(f"warning: {path.name} timestamps are not strictly increasing")
         start = float(np.array(handle["start_freq"]).ravel()[0])
         stop = float(np.array(handle["stop_freq"]).ravel()[0])
         if abs(freq_mhz[0] - start) > 1e-4 or abs(freq_mhz[-1] - stop) > 1e-3:
@@ -128,24 +149,30 @@ def convert_mat(path: Path) -> tuple[Dataset, dict, float]:
 
 
 def main() -> None:
-    mats = sorted(SOURCE.glob("*/*/*.mat"))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--source", type=Path, default=SOURCE)
+    parser.add_argument("--output", type=Path, default=OUTPUT)
+    args = parser.parse_args()
+    source = args.source
+    output = args.output
+    mats = sorted(source.glob("*/*/*.mat"))
     if not mats:
-        raise FileNotFoundError(f"No MAT files found in {SOURCE}.")
-    OUTPUT.mkdir(parents=True, exist_ok=True)
+        raise FileNotFoundError(f"No MAT files found in {source}.")
+    output.mkdir(parents=True, exist_ok=True)
     for index, path in enumerate(mats, start=1):
         day = path.parent.parent.name
-        band = path.parent.name
-        destination = OUTPUT / day / f"band{band}"
+        band = band_number(path)
+        destination = output / day / f"band{band}"
         if (destination / "dataset_info.json").is_file():
             print(f"[{index}/{len(mats)}] skip {destination}")
             continue
-        free = shutil.disk_usage(OUTPUT).free
+        free = shutil.disk_usage(output).free
         if free < 12 * 1024**3:
             raise RuntimeError(
                 f"Only {free / 1024**3:.1f} GB free; stopping before {path.name}."
             )
         dataset, info, sweep = convert_mat(path)
-        temporary = OUTPUT / f".{day}-band{band}.tmp"
+        temporary = output / f".{day}-band{band}.tmp"
         if temporary.exists():
             shutil.rmtree(temporary)
         dataset.save_to_disk(temporary)
@@ -158,7 +185,8 @@ def main() -> None:
             f"[{index}/{len(mats)}] {day}/band{band}: "
             f"({info['n_time']}, {info['n_freq']}) "
             f"{info['freq_start_mhz']:.3f}-{info['freq_end_mhz']:.3f} MHz "
-            f"sweep={sweep:.3f}s -> {destination}"
+            f"sweep={sweep:.3f}s -> {destination}",
+            flush=True,
         )
 
 

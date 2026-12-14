@@ -5,6 +5,7 @@ from tfsformer.configuration import (
 )
 from tfsformer.dataset import TFSpecFormerDataset, TFSpecFormerPretrainEvalDataset
 from tfsformer.modeling import TFSpecFormerModel
+from tfsformer.pipeline import TFSpecFormerPipeline
 from tfsformer.trainer import TFSpecFormerPreTrainer
 
 __all__ = [
@@ -14,5 +15,6 @@ __all__ = [
     "TFSpecFormerDataset",
     "TFSpecFormerPretrainEvalDataset",
     "TFSpecFormerModel",
+    "TFSpecFormerPipeline",
     "TFSpecFormerPreTrainer",
 ]
