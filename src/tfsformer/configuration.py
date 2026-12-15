@@ -281,9 +281,7 @@ class TFSpecFormerTrainingConfig(object):
         self.data_path = self.data_paths[0]
         self.eval_data_path = eval_data_path
         self.train_data_class = "all"
-        self.eval_time_contexts = list(
-            eval_time_contexts or [512, 1024, 1536, 2048]
-        )
+        self.eval_time_contexts = list(eval_time_contexts or [512, 1024, 1536, 2048])
         self.eval_horizons = list(eval_horizons or [256])
         self.eval_random_lengths = (
             list(eval_random_lengths)

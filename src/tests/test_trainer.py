@@ -51,9 +51,15 @@ class TrainerSmokeTest(unittest.TestCase):
             self.assertTrue(weights)
             self.assertTrue(plots)
             self.assertEqual(len(run_dirs), 1)
-            self.assertTrue(any(path.parent.name == "context_length_16" for path in plots))
-            self.assertTrue(any(path.parent.parent.name == "reconstruction" for path in plots))
-            self.assertTrue(any(path.parent.parent.name == "time_forecast" for path in plots))
+            self.assertTrue(
+                any(path.parent.name == "context_length_16" for path in plots)
+            )
+            self.assertTrue(
+                any(path.parent.parent.name == "reconstruction" for path in plots)
+            )
+            self.assertTrue(
+                any(path.parent.parent.name == "time_forecast" for path in plots)
+            )
             self.assertTrue(all(path.name.endswith("_gpu00.jpg") for path in plots))
             self.assertTrue(all(path.parents[2].name == "step-1" for path in plots))
             self.assertTrue(

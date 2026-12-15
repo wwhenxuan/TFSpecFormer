@@ -329,7 +329,11 @@ def plot_time_forecast(
     quantiles: Sequence[float] | None = None,
     max_context: int = 768,
 ) -> plt.Figure:
-    """Draw the input and the forecast. The input shown is at most ``max_context`` steps."""
+    """Draw the input, the true future, and the forecast.
+
+    The input shown is at most ``max_context`` steps. The true future stays
+    visible so the forecast can be compared with it.
+    """
     series = np.asarray(series, dtype=np.float64)
     hidden = np.asarray(hidden, dtype=bool)
     prediction = np.asarray(prediction, dtype=np.float64)
@@ -337,9 +341,10 @@ def plot_time_forecast(
     shown = min(max(max_context, 1), split)
     context = series[split - shown : split]
     future = prediction[:, split:] if prediction.size else prediction
+    horizon = future.shape[-1] if future.size else int(hidden[split:].sum())
+    truth = series[split - shown : split + horizon]
     fig, axis = _new_axis()
-    ctx_time = np.arange(len(context))
-    axis.plot(ctx_time, context, color="royalblue", label="series", zorder=2)
+    axis.plot(np.arange(len(truth)), truth, color="royalblue", label="series", zorder=2)
     if future.size:
         fut_time = np.arange(len(context), len(context) + future.shape[-1])
         median = _quantile_index(quantiles, future.shape[0])

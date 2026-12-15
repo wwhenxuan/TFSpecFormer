@@ -173,23 +173,39 @@ class SpectrumBatchTest(unittest.TestCase):
             root = Path(temp) / "train"
             first = np.arange(4 * 3, dtype=np.float32).reshape(4, 3)
             second = np.arange(2 * 5, dtype=np.float32).reshape(2, 5) + 10
-            for name, matrix in (("0", first), ("1", second)):
-                folder = root / name
-                Dataset.from_dict(
-                    {
-                        "targets": [matrix.tolist()],
-                        "info": [{"n_time": matrix.shape[0], "n_freq": matrix.shape[1]}],
-                    }
-                ).save_to_disk(str(folder))
+            later = np.arange(2 * 6, dtype=np.float32).reshape(2, 6) + 7
+            Dataset.from_dict(
+                {
+                    "targets": [first.tolist(), [[], [], []], later.tolist()],
+                    "info": [
+                        {"n_time": 4, "n_freq": 3},
+                        {"n_time": 3, "n_freq": 0},
+                        {"n_time": 2, "n_freq": 6},
+                    ],
+                }
+            ).save_to_disk(str(root / "0"))
+            Dataset.from_dict(
+                {
+                    "targets": [second.tolist()],
+                    "info": [{"n_time": 2, "n_freq": 5}],
+                }
+            ).save_to_disk(str(root / "1"))
             shard0 = open_training_spectra(str(root), 0)
             shard1 = open_training_spectra(str(root), 1)
         self.assertEqual(Path(shard0.path).name, "0")
         self.assertEqual(Path(shard1.path).name, "1")
-        self.assertEqual(len(shard0), 1)
+        self.assertEqual(len(shard0), 2)
+        self.assertEqual(len(shard1), 1)
+        self.assertIs(shard0[0], shard0.rows[0])
+        self.assertIs(shard1[0], shard1.rows[0])
         self.assertEqual(tuple(shard0[0].shape), (3, 4))
+        self.assertEqual(tuple(shard0[1].shape), (6, 2))
         self.assertEqual(tuple(shard1[0].shape), (5, 2))
         self.assertTrue(
             torch.equal(shard0[0], torch.from_numpy(np.ascontiguousarray(first.T)))
+        )
+        self.assertTrue(
+            torch.equal(shard0[1], torch.from_numpy(np.ascontiguousarray(later.T)))
         )
 
     def test_eval_rows_stack_in_id_order(self):

@@ -5,6 +5,7 @@ from typing import Iterator, Sequence
 import numpy as np
 import torch
 from torch.utils.data import IterableDataset
+from tqdm import tqdm
 
 from tfsformer.configuration import (
     MASK_MODES,
@@ -141,141 +142,189 @@ def _arrow_table(dataset):
     return data.table if hasattr(data, "table") else data
 
 
-def _column_cell(column, index: int):
+def _logical_offsets(array, count: int) -> np.ndarray:
+    offsets = array.offsets.to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
+    if len(offsets) == count + 1:
+        return offsets
+    base = int(getattr(array, "offset", 0))
+    return offsets[base : base + count + 1]
+
+
+def _decode_list_chunk(chunk) -> list[np.ndarray | None]:
+    """Decode one Arrow list chunk into a float32 matrix per row."""
     import pyarrow as pa
 
-    cell = column.slice(index, 1)
-    if isinstance(cell, pa.ChunkedArray):
-        cell = cell.chunk(0)
-    return cell
+    count = len(chunk)
+    if count == 0:
+        return []
+    if not (pa.types.is_list(chunk.type) or pa.types.is_large_list(chunk.type)):
+        return [None] * count
+    nulls = chunk.is_null().to_numpy(zero_copy_only=False)
+    offsets = _logical_offsets(chunk, count)
+    child = chunk.values
+    nested = pa.types.is_list(child.type) or pa.types.is_large_list(child.type)
+    if nested:
+        inner_offsets = _logical_offsets(child, len(child))
+        flat = child.flatten().to_numpy(zero_copy_only=False)
+    else:
+        inner_offsets = None
+        flat = chunk.flatten().to_numpy(zero_copy_only=False)
+    rows: list[np.ndarray | None] = []
+    for index in range(count):
+        if nulls[index]:
+            rows.append(None)
+            continue
+        start = int(offsets[index])
+        end = int(offsets[index + 1])
+        if end <= start:
+            rows.append(None)
+            continue
+        if nested:
+            widths = np.diff(inner_offsets[start : end + 1])
+            if (
+                widths.size == 0
+                or int(widths[0]) <= 0
+                or not np.all(widths == widths[0])
+            ):
+                rows.append(None)
+                continue
+            value_start = int(inner_offsets[start])
+            value_end = int(inner_offsets[end])
+            matrix = np.array(flat[value_start:value_end], dtype=np.float32, copy=True)
+            rows.append(matrix.reshape(end - start, int(widths[0])))
+            continue
+        matrix = np.array(flat[start:end], dtype=np.float32, copy=True)
+        rows.append(matrix.reshape(1, -1))
+    return rows
 
 
-def _nonempty_mask(column) -> np.ndarray:
-    import pyarrow as pa
-
-    masks = []
+def _info_axes(column, count: int) -> tuple[np.ndarray, np.ndarray]:
+    n_time = np.full(count, -1, dtype=np.int64)
+    n_freq = np.full(count, -1, dtype=np.int64)
+    if column is None:
+        return n_time, n_freq
+    cursor = 0
     for chunk in column.chunks:
-        valid = ~chunk.is_null().to_numpy(zero_copy_only=False)
-        if pa.types.is_list(chunk.type) or pa.types.is_large_list(chunk.type):
-            offsets = chunk.offsets.to_numpy(zero_copy_only=False)
-            lengths = np.diff(offsets.astype(np.int64, copy=False))
-            valid = valid & (lengths > 0)
-        masks.append(valid)
-    if not masks:
-        return np.zeros(0, dtype=bool)
-    return np.concatenate(masks)
+        size = len(chunk)
+        if size and chunk.null_count < size:
+            nulls = (
+                chunk.is_null().to_numpy(zero_copy_only=False)
+                if chunk.null_count
+                else None
+            )
+            for name, dest in (("n_time", n_time), ("n_freq", n_freq)):
+                values = chunk.field(name).fill_null(-1).to_numpy(zero_copy_only=False)
+                values = np.asarray(values, dtype=np.int64)
+                if nulls is not None:
+                    values = values.copy()
+                    values[nulls] = -1
+                dest[cursor : cursor + size] = values
+        cursor += size
+    return n_time, n_freq
 
 
-def _list_matrix(column, index: int) -> np.ndarray | None:
-    """Read one list or list-of-lists cell as a contiguous float32 matrix."""
+def _tensor_from_array(array: np.ndarray) -> torch.Tensor:
+    owned = np.array(array, dtype=np.float32, copy=True, order="C")
+    return torch.from_numpy(owned)
+
+
+class LoadedSpectra:
+    """One process's spectra, decoded into memory before training starts."""
+
+    def __init__(self, path: str, rows: list[torch.Tensor]) -> None:
+        self.path = path
+        self.rows = rows
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __getitem__(self, index: int) -> torch.Tensor:
+        return self.rows[index]
+
+
+def _load_shard_rows(path: str, process_index: int = 0) -> list[torch.Tensor]:
+    """Decode every usable row of one dataset into an owned float32 tensor."""
+    import gc
+
     import pyarrow as pa
 
-    cell = _column_cell(column, index)
-    if cell.null_count or not (
-        pa.types.is_list(cell.type) or pa.types.is_large_list(cell.type)
-    ):
-        return None
-    inner = cell.values
-    if len(inner) == 0:
-        return None
-    if pa.types.is_list(inner.type) or pa.types.is_large_list(inner.type):
-        offsets = inner.offsets.to_numpy(zero_copy_only=False)
-        widths = np.diff(offsets.astype(np.int64, copy=False))
-        if widths.size == 0 or int(widths[0]) <= 0 or not np.all(widths == widths[0]):
-            return None
-        flat = inner.flatten().to_numpy(zero_copy_only=False)
-        return np.asarray(flat, dtype=np.float32).reshape(len(inner), int(widths[0]))
-    flat = cell.flatten().to_numpy(zero_copy_only=False)
-    if flat.size == 0:
-        return None
-    return np.asarray(flat, dtype=np.float32).reshape(1, -1)
-
-
-def _spectrum_info(column, index: int) -> dict | None:
-    cell = _column_cell(column, index)
-    if cell is None or cell.null_count or not hasattr(cell, "field"):
-        return None
-    n_time = cell.field("n_time")
-    n_freq = cell.field("n_freq")
-    if n_time.null_count or n_freq.null_count:
-        return None
-    return {"n_time": int(n_time[0].as_py()), "n_freq": int(n_freq[0].as_py())}
-
-
-class MappedSpectra:
-    """One memory-mapped dataset. Rows are decoded when a batch asks for them."""
-
-    def __init__(self, path: str) -> None:
-        self.path = os.path.abspath(path)
-        dataset = open_dataset(self.path)
-        table = _arrow_table(dataset)
-        names = set(table.column_names)
-        if "targets" not in names and "target" not in names:
-            raise ValueError(f"{self.path} has neither 'targets' nor 'target'.")
-        self.targets = table.column("targets") if "targets" in names else None
-        self.target = table.column("target") if "target" in names else None
-        self.info = table.column("info") if "info" in names else None
-        valid = np.zeros(table.num_rows, dtype=bool)
-        if self.targets is not None:
-            valid = valid | _nonempty_mask(self.targets)
-        if self.target is not None:
-            valid = valid | _nonempty_mask(self.target)
-        self.rows = np.flatnonzero(valid).astype(np.int64, copy=False)
-
-    def __len__(self) -> int:
-        return int(self.rows.shape[0])
-
-    def __getitem__(self, index: int) -> torch.Tensor:
-        row = int(self.rows[index])
-        matrix = None if self.targets is None else _list_matrix(self.targets, row)
-        if matrix is not None:
-            info = None if self.info is None else _spectrum_info(self.info, row)
-            array = orient_spectrum(matrix, info)
-        else:
-            series = None if self.target is None else _list_matrix(self.target, row)
-            if series is None:
-                raise IndexError(f"{self.path} row {row} has no values.")
-            array = series
-        owned = np.array(array, dtype=np.float32, copy=True, order="C")
-        return torch.from_numpy(owned)
-
-
-class _SpectrumSequence:
-    """Several mapped datasets addressed as one sequence."""
-
-    def __init__(self, parts: Sequence[MappedSpectra]) -> None:
-        self.parts = list(parts)
-        self.path = ",".join(part.path for part in self.parts)
-        self.offsets = []
-        total = 0
-        for part in self.parts:
-            self.offsets.append(total)
-            total += len(part)
-        self.total = total
-
-    def __len__(self) -> int:
-        return self.total
-
-    def __getitem__(self, index: int) -> torch.Tensor:
-        for offset, part in zip(self.offsets, self.parts):
-            if index < offset + len(part):
-                return part[index - offset]
-        raise IndexError(index)
+    dataset = open_dataset(path)
+    table = _arrow_table(dataset)
+    names = set(table.column_names)
+    if "targets" not in names and "target" not in names:
+        raise ValueError(f"{path} has neither 'targets' nor 'target'.")
+    count = table.num_rows
+    n_time, n_freq = _info_axes(
+        table.column("info") if "info" in names else None, count
+    )
+    rows: list[torch.Tensor | None] = [None] * count
+    stages = [name for name in ("targets", "target") if name in names]
+    progress = tqdm(
+        total=count * len(stages),
+        position=process_index,
+        desc=f"process {process_index} {os.path.basename(path)}",
+        unit="row",
+        leave=True,
+        dynamic_ncols=True,
+        mininterval=0.2,
+    )
+    try:
+        if "targets" in names:
+            column = table.column("targets")
+            cursor = 0
+            chunks = column.num_chunks
+            for chunk_index, chunk in enumerate(column.chunks):
+                progress.set_postfix_str(f"targets {chunk_index + 1}/{chunks}")
+                for local, matrix in enumerate(_decode_list_chunk(chunk)):
+                    if matrix is None:
+                        continue
+                    index = cursor + local
+                    info = None
+                    if n_time[index] >= 0 and n_freq[index] >= 0:
+                        info = {
+                            "n_time": int(n_time[index]),
+                            "n_freq": int(n_freq[index]),
+                        }
+                    rows[index] = _tensor_from_array(orient_spectrum(matrix, info))
+                cursor += len(chunk)
+                progress.update(len(chunk))
+        if "target" in names:
+            column = table.column("target")
+            cursor = 0
+            chunks = column.num_chunks
+            for chunk_index, chunk in enumerate(column.chunks):
+                progress.set_postfix_str(f"target {chunk_index + 1}/{chunks}")
+                for local, matrix in enumerate(_decode_list_chunk(chunk)):
+                    index = cursor + local
+                    if matrix is not None and rows[index] is None:
+                        rows[index] = _tensor_from_array(matrix)
+                cursor += len(chunk)
+                progress.update(len(chunk))
+    finally:
+        progress.close()
+    loaded = [row for row in rows if row is not None]
+    del dataset, table, rows
+    gc.collect()
+    pa.default_memory_pool().release_unused()
+    return loaded
 
 
 def open_training_spectra(paths: str | Sequence[str], process_index: int = 0):
-    """Open only the shard assigned to ``process_index``.
+    """Load only the shard assigned to ``process_index`` into memory.
 
-    A directory of ``0``, ``1``, ``2``, ... is split across processes. The file
-    stays memory-mapped; a row is decoded when training samples it.
+    A directory of ``0``, ``1``, ``2``, ... is split across processes. Each
+    process decodes its own shard once, then sampling indexes tensors.
     """
     sources = training_sources(paths, process_index)
     if not sources:
         raise FileNotFoundError(f"No training spectra found in {paths}.")
-    parts = [MappedSpectra(path) for path in sources]
-    if len(parts) == 1:
-        return parts[0]
-    return _SpectrumSequence(parts)
+    rows: list[torch.Tensor] = []
+    loaded_paths = []
+    for path in sources:
+        absolute = os.path.abspath(path)
+        rows.extend(_load_shard_rows(absolute, process_index))
+        loaded_paths.append(absolute)
+    return LoadedSpectra(",".join(loaded_paths), rows)
 
 
 def load_spectra(paths: Sequence[str]) -> list[torch.Tensor]:
@@ -563,7 +612,9 @@ def pack_groups(
     if dataset_index is not None:
         batch["dataset_id"] = torch.full((rows,), dataset_index, dtype=torch.long)
     if context_length is not None:
-        batch["context_length"] = torch.full((rows,), int(context_length), dtype=torch.long)
+        batch["context_length"] = torch.full(
+            (rows,), int(context_length), dtype=torch.long
+        )
     return batch
 
 
@@ -581,9 +632,7 @@ def _flush_groups(groups, batch_size: int, task: str, dataset: str, dataset_inde
     length = None
     context = None
     for values, mask, ctx in groups:
-        same_window = length is None or (
-            values.shape[-1] == length and ctx == context
-        )
+        same_window = length is None or (values.shape[-1] == length and ctx == context)
         fits = rows + values.shape[0] <= batch_size
         if bucket and (not same_window or not fits):
             yield pack_groups(

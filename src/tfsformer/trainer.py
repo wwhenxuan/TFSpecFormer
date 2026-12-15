@@ -155,8 +155,8 @@ class TFSpecFormerPreTrainer(object):
         if len(spectra) == 0:
             raise FileNotFoundError(f"No spectra found in {paths}.")
         print(
-            f"Process {self.accelerator.process_index} reads {spectra.path} "
-            f"({len(spectra)} rows).",
+            f"Process {self.accelerator.process_index} loaded {spectra.path} "
+            f"into memory ({len(spectra)} rows).",
             flush=True,
         )
         return spectra
@@ -293,7 +293,8 @@ class TFSpecFormerPreTrainer(object):
                 if limit < 1:
                     continue
                 reservoirs[(task, context)] = _RowReservoir(
-                    limit, seed=rank * 1_000_003 + context + (0 if task == "random" else 17)
+                    limit,
+                    seed=rank * 1_000_003 + context + (0 if task == "random" else 17),
                 )
         return reservoirs
 
@@ -341,9 +342,7 @@ class TFSpecFormerPreTrainer(object):
         root = os.path.join(self.checkpoint_dir, f"step-{step}")
         saved = []
         for (task, context), reservoir in reservoirs.items():
-            folder = os.path.join(
-                root, VISUAL_DIRS[task], f"context_length_{context}"
-            )
+            folder = os.path.join(root, VISUAL_DIRS[task], f"context_length_{context}")
             for index, (series, mask, pred) in enumerate(reservoir.rows):
                 path = os.path.join(folder, f"{index}_gpu{rank:02d}.jpg")
                 if self._save_channel_plot(series, mask, pred, path, task):

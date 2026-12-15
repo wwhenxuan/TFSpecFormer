@@ -17,7 +17,21 @@ SIZE="tiny"
 # Total rows per step. Each GPU samples BATCH_SIZE/NUM_GPUS rows itself,
 # and a group stays on the GPU that sampled it.
 # tiny on 4x V100-32GB, sequence 2304: 896 rows per card, about 26 GiB.
-BATCH_SIZE=3584
+BATCH_SIZE=3072
+
+# Optimizer updates. One step is one global batch, not one pass over the data.
+NUM_TRAINING_STEPS=500000
+# Run evaluation and save a checkpoint every this many steps.
+NUM_TEST_STEPS=50
+# OneCycleLR warmup length. The schedule peaks at LEARNING_RATE, then anneals.
+NUM_WARMUP_STEPS=128
+LEARNING_RATE=5e-4
+WEIGHT_DECAY=0.0
+BETA1=0.9
+BETA2=0.999
+EPSILON=1e-8
+# cos or linear.
+ANNEAL_STRATEGY="cos"
 
 # Previous checkpoint to load. Leave empty to train from scratch.
 # Weights only: a step directory, or its pretrained/ subdirectory.
@@ -57,6 +71,14 @@ if [[ "$BATCH_SIZE" -lt "$NUM_GPUS" || $((BATCH_SIZE % NUM_GPUS)) -ne 0 ]]; then
   echo "BATCH_SIZE must be a positive multiple of NUM_GPUS (${NUM_GPUS})." >&2
   exit 1
 fi
+if [[ "$NUM_TRAINING_STEPS" -lt 1 || "$NUM_TEST_STEPS" -lt 1 || "$NUM_WARMUP_STEPS" -lt 0 ]]; then
+  echo "NUM_TRAINING_STEPS and NUM_TEST_STEPS must be >= 1, and NUM_WARMUP_STEPS must be >= 0." >&2
+  exit 1
+fi
+if [[ "$ANNEAL_STRATEGY" != "cos" && "$ANNEAL_STRATEGY" != "linear" ]]; then
+  echo "ANNEAL_STRATEGY must be cos or linear." >&2
+  exit 1
+fi
 if [[ "$MODEL_PARAMS_ONLY" != "0" && "$MODEL_PARAMS_ONLY" != "1" ]]; then
   echo "MODEL_PARAMS_ONLY must be 0 or 1." >&2
   exit 1
@@ -89,6 +111,15 @@ args=(
   src/pre_training.py
   --size "$SIZE"
   --batch-size "$BATCH_SIZE"
+  --num-training-steps "$NUM_TRAINING_STEPS"
+  --num-test-steps "$NUM_TEST_STEPS"
+  --num-warmup-steps "$NUM_WARMUP_STEPS"
+  --learning-rate "$LEARNING_RATE"
+  --weight-decay "$WEIGHT_DECAY"
+  --beta1 "$BETA1"
+  --beta2 "$BETA2"
+  --epsilon "$EPSILON"
+  --anneal-strategy "$ANNEAL_STRATEGY"
   --checkpoint-path "$CHECKPOINT_PATH"
   --report-to "$REPORT_TO"
   --swanlab-project "$SWANLAB_PROJECT"
@@ -124,6 +155,7 @@ elif [[ "$MODEL_PARAMS_ONLY" == "1" ]]; then
 else
   echo "Training ${SIZE} on ${NUM_GPUS} GPU(s), restoring the full state from ${RESUME}."
 fi
+echo "Schedule: ${NUM_TRAINING_STEPS} steps, eval every ${NUM_TEST_STEPS}, warmup ${NUM_WARMUP_STEPS}, lr ${LEARNING_RATE}"
 echo "Logging: ${REPORT_TO} project=${SWANLAB_PROJECT} mode=${SWANLAB_MODE}"
 
 "${launch[@]}" "${args[@]}"
