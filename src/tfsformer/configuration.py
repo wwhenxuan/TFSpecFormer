@@ -18,7 +18,7 @@ MASK_MODES = ("random", "time", "frequency")
 # ``attn_layers`` is 0-based. Listed layers are 1-based:
 # tiny uses ReLU on layers 2 and 4; small, base, and large on 2 and 5.
 MODEL_SIZES = {
-    "tiny": {  # 4.31M
+    "tiny": {  # 4.31M batch_size 3840
         "d_model": 256,
         "d_kv": 64,
         "d_ff": 768,
@@ -26,7 +26,7 @@ MODEL_SIZES = {
         "num_heads": 4,
         "attn_layers": ["mha", "relu", "mha", "relu"],
     },
-    "small": {  # 13.65M
+    "small": {  # 13.65M batch_size 2048
         "d_model": 384,
         "d_kv": 64,
         "d_ff": 1152,
@@ -34,7 +34,7 @@ MODEL_SIZES = {
         "num_heads": 6,
         "attn_layers": ["mha", "relu", "mha", "mha", "relu", "mha"],
     },
-    "base": {  # 24.12M
+    "base": {  # 24.12M batch_size 1792
         "d_model": 512,
         "d_kv": 64,
         "d_ff": 1536,
@@ -42,7 +42,7 @@ MODEL_SIZES = {
         "num_heads": 8,
         "attn_layers": ["mha", "relu", "mha", "mha", "relu", "mha"],
     },
-    "large": {  # 51.09M
+    "large": {  # 51.09M batch_size 1280
         "d_model": 768,
         "d_kv": 64,
         "d_ff": 2048,
