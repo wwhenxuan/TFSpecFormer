@@ -150,52 +150,129 @@ def _logical_offsets(array, count: int) -> np.ndarray:
     return offsets[base : base + count + 1]
 
 
-def _decode_list_chunk(chunk) -> list[np.ndarray | None]:
-    """Decode one Arrow list chunk into a float32 matrix per row."""
+def _primitive_buffer(array) -> np.ndarray:
+    """Float values of one list array. Zero-copy when the chunk is contiguous."""
     import pyarrow as pa
 
+    values = array.values
+    if int(getattr(array, "offset", 0)) == 0 and int(getattr(values, "offset", 0)) == 0:
+        try:
+            return values.to_numpy(zero_copy_only=True)
+        except (pa.ArrowInvalid, ValueError):
+            return values.to_numpy(zero_copy_only=False)
+    return np.asarray(array.flatten().to_numpy(zero_copy_only=False))
+
+
+def _rectangular_rows(
+    offsets: np.ndarray, inner_offsets: np.ndarray, nulls: np.ndarray
+):
+    """Rows whose inner lists share one positive width."""
+    starts = offsets[:-1]
+    ends = offsets[1:]
+    counts = ends - starts
+    widths = np.diff(inner_offsets)
+    if len(widths) == 0:
+        empty = np.zeros(len(counts), dtype=bool)
+        zeros = np.zeros(len(counts), dtype=np.int64)
+        return empty, counts, zeros, zeros, zeros
+    changes = np.zeros(len(widths), dtype=np.int32)
+    if len(widths) > 1:
+        changes[1:] = np.cumsum(widths[1:] != widths[:-1])
+    last = np.clip(ends - 1, 0, max(len(widths) - 1, 0))
+    first = np.clip(starts, 0, max(len(widths) - 1, 0))
+    uniform = changes[last] == changes[first]
+    width = np.zeros(len(counts), dtype=np.int64)
+    usable = counts > 0
+    width[usable] = widths[first[usable]]
+    value_start = inner_offsets[starts]
+    value_end = inner_offsets[ends]
+    span = value_end - value_start
+    valid = (~nulls) & usable & (width > 0) & uniform & (span == width * counts)
+    return valid, counts, width, value_start, value_end
+
+
+def _matrix_tensor(
+    flat: np.ndarray, start: int, end: int, rows: int, cols: int, transpose: bool
+):
+    """Copy one matrix once, into ``(F, T)`` when ``transpose`` is set."""
+    src = np.reshape(flat[start:end], (rows, cols))
+    if not transpose:
+        out = np.empty((rows, cols), dtype=np.float32)
+        np.copyto(out, src)
+        return torch.from_numpy(out)
+    out = np.empty((cols, rows), dtype=np.float32)
+    # A tiled transpose keeps each read inside cache. One bulk transpose does not.
+    tile = 64
+    if rows < tile or cols < tile:
+        np.copyto(out, src.T)
+        return torch.from_numpy(out)
+    for offset in range(0, rows, tile):
+        block = src[offset : offset + tile]
+        out[:, offset : offset + tile] = block.T
+    return torch.from_numpy(out)
+
+
+def _store_nested_chunk(
+    chunk, rows: list, cursor: int, n_time: np.ndarray, n_freq: np.ndarray
+) -> None:
     count = len(chunk)
     if count == 0:
-        return []
-    if not (pa.types.is_list(chunk.type) or pa.types.is_large_list(chunk.type)):
-        return [None] * count
+        return
     nulls = chunk.is_null().to_numpy(zero_copy_only=False)
     offsets = _logical_offsets(chunk, count)
     child = chunk.values
-    nested = pa.types.is_list(child.type) or pa.types.is_large_list(child.type)
-    if nested:
-        inner_offsets = _logical_offsets(child, len(child))
-        flat = child.flatten().to_numpy(zero_copy_only=False)
-    else:
-        inner_offsets = None
-        flat = chunk.flatten().to_numpy(zero_copy_only=False)
-    rows: list[np.ndarray | None] = []
-    for index in range(count):
-        if nulls[index]:
-            rows.append(None)
+    inner_offsets = _logical_offsets(child, len(child))
+    flat = _primitive_buffer(child)
+    valid, counts, width, value_start, value_end = _rectangular_rows(
+        offsets, inner_offsets, nulls
+    )
+    for local in np.flatnonzero(valid):
+        index = cursor + int(local)
+        rows_n = int(counts[local])
+        cols = int(width[local])
+        time_n = int(n_time[index])
+        freq_n = int(n_freq[index])
+        already = time_n == cols and freq_n == rows_n
+        transpose = not already
+        rows[index] = _matrix_tensor(
+            flat,
+            int(value_start[local]),
+            int(value_end[local]),
+            rows_n,
+            cols,
+            transpose,
+        )
+
+
+def _column_is_nested(column) -> bool:
+    import pyarrow as pa
+
+    for chunk in column.chunks:
+        if len(chunk) == 0:
             continue
-        start = int(offsets[index])
-        end = int(offsets[index + 1])
+        child = chunk.values
+        return bool(pa.types.is_list(child.type) or pa.types.is_large_list(child.type))
+    return False
+
+
+def _store_flat_chunk(chunk, rows: list, cursor: int) -> None:
+    count = len(chunk)
+    if count == 0:
+        return
+    nulls = chunk.is_null().to_numpy(zero_copy_only=False)
+    offsets = _logical_offsets(chunk, count)
+    flat = _primitive_buffer(chunk)
+    for local in range(count):
+        index = cursor + local
+        if rows[index] is not None or nulls[local]:
+            continue
+        start = int(offsets[local])
+        end = int(offsets[local + 1])
         if end <= start:
-            rows.append(None)
             continue
-        if nested:
-            widths = np.diff(inner_offsets[start : end + 1])
-            if (
-                widths.size == 0
-                or int(widths[0]) <= 0
-                or not np.all(widths == widths[0])
-            ):
-                rows.append(None)
-                continue
-            value_start = int(inner_offsets[start])
-            value_end = int(inner_offsets[end])
-            matrix = np.array(flat[value_start:value_end], dtype=np.float32, copy=True)
-            rows.append(matrix.reshape(end - start, int(widths[0])))
-            continue
-        matrix = np.array(flat[start:end], dtype=np.float32, copy=True)
-        rows.append(matrix.reshape(1, -1))
-    return rows
+        out = np.empty((1, end - start), dtype=np.float32)
+        out[0] = flat[start:end]
+        rows[index] = torch.from_numpy(out)
 
 
 def _info_axes(column, count: int) -> tuple[np.ndarray, np.ndarray]:
@@ -221,11 +298,6 @@ def _info_axes(column, count: int) -> tuple[np.ndarray, np.ndarray]:
                 dest[cursor : cursor + size] = values
         cursor += size
     return n_time, n_freq
-
-
-def _tensor_from_array(array: np.ndarray) -> torch.Tensor:
-    owned = np.array(array, dtype=np.float32, copy=True, order="C")
-    return torch.from_numpy(owned)
 
 
 class LoadedSpectra:
@@ -273,19 +345,13 @@ def _load_shard_rows(path: str, process_index: int = 0) -> list[torch.Tensor]:
             column = table.column("targets")
             cursor = 0
             chunks = column.num_chunks
+            nested = _column_is_nested(column)
             for chunk_index, chunk in enumerate(column.chunks):
                 progress.set_postfix_str(f"targets {chunk_index + 1}/{chunks}")
-                for local, matrix in enumerate(_decode_list_chunk(chunk)):
-                    if matrix is None:
-                        continue
-                    index = cursor + local
-                    info = None
-                    if n_time[index] >= 0 and n_freq[index] >= 0:
-                        info = {
-                            "n_time": int(n_time[index]),
-                            "n_freq": int(n_freq[index]),
-                        }
-                    rows[index] = _tensor_from_array(orient_spectrum(matrix, info))
+                if nested:
+                    _store_nested_chunk(chunk, rows, cursor, n_time, n_freq)
+                else:
+                    _store_flat_chunk(chunk, rows, cursor)
                 cursor += len(chunk)
                 progress.update(len(chunk))
         if "target" in names:
@@ -294,10 +360,7 @@ def _load_shard_rows(path: str, process_index: int = 0) -> list[torch.Tensor]:
             chunks = column.num_chunks
             for chunk_index, chunk in enumerate(column.chunks):
                 progress.set_postfix_str(f"target {chunk_index + 1}/{chunks}")
-                for local, matrix in enumerate(_decode_list_chunk(chunk)):
-                    index = cursor + local
-                    if matrix is not None and rows[index] is None:
-                        rows[index] = _tensor_from_array(matrix)
+                _store_flat_chunk(chunk, rows, cursor)
                 cursor += len(chunk)
                 progress.update(len(chunk))
     finally:

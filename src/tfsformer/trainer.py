@@ -431,19 +431,15 @@ class TFSpecFormerPreTrainer(object):
             self.accelerator.load_state(self.resume_from_checkpoint)
 
         self._setup_logging()
-        progress = tqdm(
-            range(1, self.num_training_steps + 1),
-            disable=not self.accelerator.is_main_process,
-        )
-        for step in progress:
+        progress = self._open_train_progress(0)
+        for step in range(1, self.num_training_steps + 1):
             batch = train_dataset.sample_batch()
             loss = self._train_step(batch)
             loss_value = self.accelerator.gather(loss).mean().item()
             learning_rate = self.scheduler.get_last_lr()[0]
-            if self.accelerator.is_main_process:
-                progress.set_postfix(
-                    loss=f"{loss_value:.4f}", lr=f"{learning_rate:.2e}"
-                )
+            progress.update(1)
+            progress.set_description(f"[Training Step {step}: Loss: {loss_value:.4f}]")
+            progress.set_postfix(lr=f"{learning_rate:.2e}")
             self._log(
                 step,
                 {
@@ -472,6 +468,31 @@ class TFSpecFormerPreTrainer(object):
                             metrics[label] = self._swanlab.Image(match)
                 self._log(step, metrics)
                 self.save_checkpoint(step, loss_value, eval_loss)
+                progress.close()
+                progress = (
+                    self._open_train_progress(step)
+                    if step < self.num_training_steps
+                    else None
+                )
 
+        if progress is not None:
+            progress.close()
         if self._swanlab is not None:
             self._swanlab.finish()
+
+    def _steps_until_next_test(self, step: int) -> int:
+        """Training steps from ``step`` until the next evaluation."""
+        remaining = self.num_training_steps - step
+        if remaining <= 0:
+            return 0
+        into_interval = step % self.num_test_steps
+        until_test = self.num_test_steps - into_interval
+        return min(until_test, remaining)
+
+    def _open_train_progress(self, step: int):
+        """Bar covering only the steps up to the next test."""
+        return tqdm(
+            total=self._steps_until_next_test(step),
+            disable=not self.accelerator.is_main_process,
+            leave=False,
+        )
