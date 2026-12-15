@@ -41,10 +41,17 @@ class TrainerSmokeTest(unittest.TestCase):
             trainer.run()
             pretrained = list(Path(temp_dir).glob("**/pretrained/config.json"))
             weights = list(Path(temp_dir).glob("**/pretrained/model.safetensors"))
-            plots = list(Path(temp_dir).glob("**/plots/step-1.png"))
+            plots = list(Path(temp_dir).glob("**/step-1/forecast.png"))
+            run_dirs = [
+                path
+                for path in Path(temp_dir).iterdir()
+                if path.is_dir() and path.name.startswith("tfspecformer_tiny_")
+            ]
             self.assertTrue(pretrained)
             self.assertTrue(weights)
             self.assertTrue(plots)
+            self.assertEqual(len(run_dirs), 1)
+            self.assertEqual(plots[0].parent.name, "step-1")
             self.assertTrue(
                 any(
                     path.name == "optimizer.bin" or path.suffix == ".safetensors"

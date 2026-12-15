@@ -87,6 +87,7 @@ def main() -> None:
         training_config,
         resume_from_checkpoint=args.resume,
         model_params_only=args.model_params_only,
+        size=args.size,
     )
     trainer.run()
 

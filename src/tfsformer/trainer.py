@@ -61,10 +61,12 @@ class TFSpecFormerPreTrainer(object):
         model_params_only: bool = False,
         train_inputs=None,
         eval_inputs=None,
+        size: str = "tiny",
     ) -> None:
         self.accelerator = accelerator
         self.model_config = model_config
         self.training_config = training_config
+        self.size = size
         self.forecasting = model_config.forecasting
         self.resume_from_checkpoint = resume_from_checkpoint
         self.model_params_only = model_params_only
@@ -82,11 +84,11 @@ class TFSpecFormerPreTrainer(object):
         self._prepare_checkpoint_dir()
 
     def _prepare_checkpoint_dir(self) -> None:
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         holder = [stamp] if self.accelerator.is_main_process else [None]
         if self.accelerator.num_processes > 1:
             broadcast_object_list(holder, from_process=0)
-        self.run_name = f"tfsformer-{holder[0]}"
+        self.run_name = f"tfspecformer_{self.size}_{holder[0]}"
         self.checkpoint_dir = os.path.join(
             self.training_config.checkpoint_path, self.run_name
         )
@@ -325,24 +327,25 @@ class TFSpecFormerPreTrainer(object):
         if not rows:
             return None
         figure = plot_forecast_grid(rows, quantiles=self.forecasting.quantiles)
-        folder = os.path.join(self.checkpoint_dir, "plots")
+        folder = os.path.join(self.checkpoint_dir, f"step-{step}")
         os.makedirs(folder, exist_ok=True)
-        path = os.path.join(folder, f"step-{step}.png")
+        path = os.path.join(folder, "forecast.png")
         figure.savefig(path, bbox_inches="tight")
         plt.close(figure)
         return path
 
     def save_checkpoint(self, step: int, train_loss: float, eval_loss: float) -> None:
-        folder = os.path.join(
-            self.checkpoint_dir, f"checkpoint-{step}-{train_loss:.5f}-{eval_loss:.5f}"
-        )
+        folder = os.path.join(self.checkpoint_dir, f"step-{step}")
         os.makedirs(folder, exist_ok=True)
         self.accelerator.wait_for_everyone()
         self.accelerator.save_state(folder, safe_serialization=True)
         if self.accelerator.is_main_process:
             unwrapped = self.accelerator.unwrap_model(self.model)
             unwrapped.save_pretrained(os.path.join(folder, "pretrained"))
-            self.accelerator.print(f"Saved checkpoint to {folder}")
+            self.accelerator.print(
+                f"Saved checkpoint to {folder} "
+                f"(train {train_loss:.5f}, eval {eval_loss:.5f})"
+            )
         self.accelerator.wait_for_everyone()
 
     def run(self) -> None:

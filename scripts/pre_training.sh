@@ -20,15 +20,16 @@ SIZE="tiny"
 BATCH_SIZE=3584
 
 # Previous checkpoint to load. Leave empty to train from scratch.
-# Weights only: the checkpoint directory, or its pretrained/ subdirectory.
-# Full state: the checkpoint directory that Accelerate saved.
+# Weights only: a step directory, or its pretrained/ subdirectory.
+# Full state: a step directory, for example checkpoints/tfspecformer_tiny_20261215_192150/step-500.
 RESUME=""
 # 1: load only the pretrained weights and start a new optimizer.
 # 0: restore the optimizer, scheduler, and step as well.
 # This switch applies only when RESUME is set.
 MODEL_PARAMS_ONLY=1
 
-# New checkpoints and forecast plots are written under this directory.
+# Each run creates checkpoints/tfspecformer_<size>_<YYYYMMDD>_<HHMMSS>/.
+# Every eval writes step-<step>/ with pretrained weights and forecast.png.
 CHECKPOINT_PATH="./checkpoints"
 
 # swanlab writes metrics to the cloud. none turns logging off.
