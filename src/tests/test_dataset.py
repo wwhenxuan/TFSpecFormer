@@ -17,6 +17,7 @@ from tfsformer.dataset import (
     find_dataset_dirs,
     frequency_hidden,
     load_spectra,
+    open_training_spectra,
     random_hidden,
     resolve_mask_mode,
     series_from_record,
@@ -165,6 +166,32 @@ class SpectrumBatchTest(unittest.TestCase):
             torch.equal(loaded[0], torch.from_numpy(np.ascontiguousarray(stored.T)))
         )
 
+    def test_each_process_reads_its_own_numbered_shard(self):
+        from datasets import Dataset
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "train"
+            first = np.arange(4 * 3, dtype=np.float32).reshape(4, 3)
+            second = np.arange(2 * 5, dtype=np.float32).reshape(2, 5) + 10
+            for name, matrix in (("0", first), ("1", second)):
+                folder = root / name
+                Dataset.from_dict(
+                    {
+                        "targets": [matrix.tolist()],
+                        "info": [{"n_time": matrix.shape[0], "n_freq": matrix.shape[1]}],
+                    }
+                ).save_to_disk(str(folder))
+            shard0 = open_training_spectra(str(root), 0)
+            shard1 = open_training_spectra(str(root), 1)
+        self.assertEqual(Path(shard0.path).name, "0")
+        self.assertEqual(Path(shard1.path).name, "1")
+        self.assertEqual(len(shard0), 1)
+        self.assertEqual(tuple(shard0[0].shape), (3, 4))
+        self.assertEqual(tuple(shard1[0].shape), (5, 2))
+        self.assertTrue(
+            torch.equal(shard0[0], torch.from_numpy(np.ascontiguousarray(first.T)))
+        )
+
     def test_eval_rows_stack_in_id_order(self):
         from datasets import Dataset
 
@@ -293,7 +320,7 @@ class SpectrumBatchTest(unittest.TestCase):
         self.assertEqual(int(kept.sum()), 6)
         self.assertTrue(np.all(wiped | kept))
 
-    def test_eval_windows_place_time_frequency_and_random_masks(self):
+    def test_eval_windows_place_time_and_random_masks(self):
         spectrum = torch.arange(12 * 96, dtype=torch.float32).reshape(12, 96)
         dataset = TFSpecFormerPretrainEvalDataset(
             [("toy", spectrum)],
@@ -302,13 +329,11 @@ class SpectrumBatchTest(unittest.TestCase):
             time_contexts=(32,),
             horizons=(16,),
             random_lengths=(32,),
-            frequency_channels=8,
-            frequency_time=32,
+            random_ratio=0.35,
         )
         batches = list(dataset)
         again = list(dataset)
         time_batches = [batch for batch in batches if batch["task"] == "time"]
-        frequency_batches = [batch for batch in batches if batch["task"] == "frequency"]
         random_batches = [batch for batch in batches if batch["task"] == "random"]
 
         self.assertEqual(len(time_batches), 4)
@@ -316,21 +341,17 @@ class SpectrumBatchTest(unittest.TestCase):
         self.assertTrue(torch.equal(time_batches[1]["values"], spectrum[6:, :48]))
         self.assertTrue(torch.all(time_batches[0]["input_mask"][:, :-16] == 1))
         self.assertTrue(torch.all(time_batches[0]["input_mask"][:, -16:] == 0))
+        self.assertTrue(torch.all(time_batches[0]["context_length"] == 32))
         self.assertEqual(time_batches[0]["group_ids"].tolist(), [0, 0, 0, 0, 0, 0])
         self.assertEqual(time_batches[0]["dataset"], "toy")
-
-        self.assertEqual(frequency_batches[0]["values"].shape, (9, 32))
-        self.assertTrue(torch.equal(frequency_batches[0]["values"], spectrum[:9, :32]))
-        self.assertTrue(torch.all(frequency_batches[0]["input_mask"][:-1] == 1))
-        self.assertTrue(torch.all(frequency_batches[0]["input_mask"][-1] == 0))
-        self.assertTrue(
-            torch.equal(frequency_batches[4]["values"], spectrum.flip(0)[:9, :32])
-        )
-        self.assertTrue(torch.all(frequency_batches[4]["input_mask"][-1] == 0))
+        self.assertFalse(any(batch["task"] == "frequency" for batch in batches))
 
         self.assertEqual(random_batches[0]["values"].shape, (6, 32))
         self.assertTrue(torch.equal(random_batches[0]["values"], spectrum[:6, :32]))
+        self.assertTrue(torch.all(random_batches[0]["context_length"] == 32))
         mask = random_batches[0]["input_mask"]
+        hidden_tokens = (mask[:, ::16] == 0).sum(dim=-1)
+        self.assertTrue(torch.all(hidden_tokens == round(0.35 * (32 // 16))))
         for start in range(0, mask.shape[-1], 16):
             self.assertTrue(
                 torch.all(mask[:, start : start + 16] == mask[:, start : start + 1])

@@ -244,12 +244,13 @@ class TFSpecFormerTrainingConfig(object):
         mask_ratio_min: float = 0.25,
         mask_ratio_max: float = 0.40,
         data_paths: Optional[List[str]] = None,
-        eval_data_path: str = "data/eval_datasets",
+        eval_data_path: str = "data/pretraining/test",
         eval_time_contexts: Optional[List[int]] = None,
         eval_horizons: Optional[List[int]] = None,
         eval_random_lengths: Optional[List[int]] = None,
         eval_frequency_channels: int = 8,
         eval_frequency_time: int = 1024,
+        eval_random_ratio: float = 0.35,
         min_span_patches: int = 1,
         max_span_patches: int = 4,
         max_mask_spans: int = 4,
@@ -276,16 +277,27 @@ class TFSpecFormerTrainingConfig(object):
         self.num_training_steps = num_training_steps
         self.num_test_steps = num_test_steps
         self.checkpoint_path = checkpoint_path
-        self.data_paths = list(data_paths or ["data/ElectroSense", "data/time_series"])
+        self.data_paths = list(data_paths or ["data/pretraining/train"])
         self.data_path = self.data_paths[0]
         self.eval_data_path = eval_data_path
         self.train_data_class = "all"
-        self.eval_time_contexts = list(eval_time_contexts or [512, 768, 1024])
-        self.eval_horizons = list(eval_horizons or [16, 32, 64, 128, 256])
-        self.eval_random_lengths = list(eval_random_lengths or [512, 768, 1024, 1280])
+        self.eval_time_contexts = list(
+            eval_time_contexts or [512, 1024, 1536, 2048]
+        )
+        self.eval_horizons = list(eval_horizons or [256])
+        self.eval_random_lengths = (
+            list(eval_random_lengths)
+            if eval_random_lengths is not None
+            else list(self.eval_time_contexts)
+        )
         self.eval_frequency_channels = eval_frequency_channels
         self.eval_frequency_time = eval_frequency_time
         self.eval_context_lengths = list(self.eval_time_contexts)
+        if not 0.0 <= eval_random_ratio <= 1.0:
+            raise ValueError(
+                f"eval_random_ratio must be between 0 and 1, found {eval_random_ratio}."
+            )
+        self.eval_random_ratio = eval_random_ratio
 
         probs = dict(mask_mode_probs or {"random": 0.6, "time": 0.3, "frequency": 0.1})
         missing = set(MASK_MODES) - set(probs)

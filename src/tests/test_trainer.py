@@ -41,7 +41,7 @@ class TrainerSmokeTest(unittest.TestCase):
             trainer.run()
             pretrained = list(Path(temp_dir).glob("**/pretrained/config.json"))
             weights = list(Path(temp_dir).glob("**/pretrained/model.safetensors"))
-            plots = list(Path(temp_dir).glob("**/step-1/forecast.png"))
+            plots = list(Path(temp_dir).glob("**/step-1/**/*.jpg"))
             run_dirs = [
                 path
                 for path in Path(temp_dir).iterdir()
@@ -51,7 +51,11 @@ class TrainerSmokeTest(unittest.TestCase):
             self.assertTrue(weights)
             self.assertTrue(plots)
             self.assertEqual(len(run_dirs), 1)
-            self.assertEqual(plots[0].parent.name, "step-1")
+            self.assertTrue(any(path.parent.name == "context_length_16" for path in plots))
+            self.assertTrue(any(path.parent.parent.name == "reconstruction" for path in plots))
+            self.assertTrue(any(path.parent.parent.name == "time_forecast" for path in plots))
+            self.assertTrue(all(path.name.endswith("_gpu00.jpg") for path in plots))
+            self.assertTrue(all(path.parents[2].name == "step-1" for path in plots))
             self.assertTrue(
                 any(
                     path.name == "optimizer.bin" or path.suffix == ".safetensors"

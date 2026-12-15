@@ -250,6 +250,122 @@ def count_parameters(model: nn.Module) -> tuple[int, int]:
     return total, trainable
 
 
+def _quantile_index(quantiles: Sequence[float] | None, count: int) -> int:
+    if quantiles is not None and 0.5 in list(quantiles):
+        return list(quantiles).index(0.5)
+    return count // 2
+
+
+def _hidden_spans(hidden: np.ndarray) -> list[tuple[int, int]]:
+    spans = []
+    start = None
+    for index, masked in enumerate(np.asarray(hidden, dtype=bool)):
+        if masked and start is None:
+            start = index
+        elif not masked and start is not None:
+            spans.append((start, index))
+            start = None
+    if start is not None:
+        spans.append((start, len(hidden)))
+    return spans
+
+
+def _new_axis():
+    fig, axis = plt.subplots(figsize=(20, 3), dpi=100)
+    return fig, axis
+
+
+def plot_masked_reconstruction(
+    series: np.ndarray,
+    hidden: np.ndarray,
+    prediction: np.ndarray,
+    quantiles: Sequence[float] | None = None,
+) -> plt.Figure:
+    """Draw the full series, gray spans on masked steps, and the reconstruction."""
+    series = np.asarray(series, dtype=np.float64)
+    hidden = np.asarray(hidden, dtype=bool)
+    prediction = np.asarray(prediction, dtype=np.float64)
+    fig, axis = _new_axis()
+    time = np.arange(len(series))
+    axis.plot(time, series, color="royalblue", label="series", zorder=2)
+    spans = _hidden_spans(hidden)
+    for index, (start, end) in enumerate(spans):
+        axis.axvspan(
+            start,
+            end,
+            color="0.85",
+            zorder=0,
+            label="masked" if index == 0 else None,
+        )
+    if prediction.size and hidden.any():
+        median = _quantile_index(quantiles, prediction.shape[0])
+        low = np.full(len(series), np.nan)
+        high = np.full(len(series), np.nan)
+        middle = np.full(len(series), np.nan)
+        low[hidden] = prediction[0, hidden]
+        high[hidden] = prediction[-1, hidden]
+        middle[hidden] = prediction[median, hidden]
+        axis.plot(
+            time,
+            middle,
+            color="darkorange",
+            linestyle="--",
+            label="prediction",
+            zorder=3,
+        )
+        axis.fill_between(
+            time, low, high, color="darkorange", alpha=0.25, label="interval", zorder=1
+        )
+    axis.grid(alpha=0.2)
+    axis.legend(loc="upper left", fontsize=8)
+    fig.tight_layout()
+    return fig
+
+
+def plot_time_forecast(
+    series: np.ndarray,
+    hidden: np.ndarray,
+    prediction: np.ndarray,
+    quantiles: Sequence[float] | None = None,
+    max_context: int = 768,
+) -> plt.Figure:
+    """Draw the input and the forecast. The input shown is at most ``max_context`` steps."""
+    series = np.asarray(series, dtype=np.float64)
+    hidden = np.asarray(hidden, dtype=bool)
+    prediction = np.asarray(prediction, dtype=np.float64)
+    split = int(np.flatnonzero(hidden)[0]) if hidden.any() else len(series)
+    shown = min(max(max_context, 1), split)
+    context = series[split - shown : split]
+    future = prediction[:, split:] if prediction.size else prediction
+    fig, axis = _new_axis()
+    ctx_time = np.arange(len(context))
+    axis.plot(ctx_time, context, color="royalblue", label="series", zorder=2)
+    if future.size:
+        fut_time = np.arange(len(context), len(context) + future.shape[-1])
+        median = _quantile_index(quantiles, future.shape[0])
+        axis.plot(
+            fut_time,
+            future[median],
+            color="darkorange",
+            linestyle="--",
+            label="prediction",
+            zorder=3,
+        )
+        axis.fill_between(
+            fut_time,
+            future[0],
+            future[-1],
+            color="darkorange",
+            alpha=0.25,
+            label="interval",
+            zorder=1,
+        )
+    axis.grid(alpha=0.2)
+    axis.legend(loc="upper left", fontsize=8)
+    fig.tight_layout()
+    return fig
+
+
 def plot_confidence_prediction(
     context: np.ndarray,
     target: np.ndarray,

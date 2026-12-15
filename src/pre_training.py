@@ -43,7 +43,7 @@ def main() -> None:
 
     training_config = TFSpecFormerTrainingConfig()
     if args.data_path is not None:
-        training_config.data_paths = [args.data_path, "data/time_series"]
+        training_config.data_paths = [args.data_path]
         training_config.data_path = args.data_path
     if args.eval_data_path is not None:
         training_config.eval_data_path = args.eval_data_path

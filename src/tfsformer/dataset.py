@@ -105,6 +105,179 @@ def _row_dict(row, columns: Sequence[str]) -> dict:
     return data
 
 
+def shard_directories(path: str) -> list[str]:
+    """Numeric child datasets, ordered by shard index. ``train/0`` then ``train/1``."""
+    if not path or not os.path.isdir(path):
+        return []
+    shards = []
+    for name in os.listdir(path):
+        if not name.isdigit():
+            continue
+        directory = os.path.join(path, name)
+        marker = os.path.join(directory, "dataset_info.json")
+        if os.path.isdir(directory) and os.path.isfile(marker):
+            shards.append(directory)
+    return sorted(shards, key=lambda directory: int(os.path.basename(directory)))
+
+
+def training_sources(paths: str | Sequence[str], process_index: int) -> list[str]:
+    """Pick this process's dataset. Numbered shards are split one process per shard."""
+    if isinstance(paths, (str, os.PathLike)):
+        paths = [os.fspath(paths)]
+    chosen = []
+    for path in paths:
+        if not path or not os.path.isdir(path):
+            continue
+        shards = shard_directories(path)
+        if shards:
+            chosen.append(shards[int(process_index) % len(shards)])
+            continue
+        chosen.extend(find_dataset_dirs(path))
+    return chosen
+
+
+def _arrow_table(dataset):
+    data = dataset.data
+    return data.table if hasattr(data, "table") else data
+
+
+def _column_cell(column, index: int):
+    import pyarrow as pa
+
+    cell = column.slice(index, 1)
+    if isinstance(cell, pa.ChunkedArray):
+        cell = cell.chunk(0)
+    return cell
+
+
+def _nonempty_mask(column) -> np.ndarray:
+    import pyarrow as pa
+
+    masks = []
+    for chunk in column.chunks:
+        valid = ~chunk.is_null().to_numpy(zero_copy_only=False)
+        if pa.types.is_list(chunk.type) or pa.types.is_large_list(chunk.type):
+            offsets = chunk.offsets.to_numpy(zero_copy_only=False)
+            lengths = np.diff(offsets.astype(np.int64, copy=False))
+            valid = valid & (lengths > 0)
+        masks.append(valid)
+    if not masks:
+        return np.zeros(0, dtype=bool)
+    return np.concatenate(masks)
+
+
+def _list_matrix(column, index: int) -> np.ndarray | None:
+    """Read one list or list-of-lists cell as a contiguous float32 matrix."""
+    import pyarrow as pa
+
+    cell = _column_cell(column, index)
+    if cell.null_count or not (
+        pa.types.is_list(cell.type) or pa.types.is_large_list(cell.type)
+    ):
+        return None
+    inner = cell.values
+    if len(inner) == 0:
+        return None
+    if pa.types.is_list(inner.type) or pa.types.is_large_list(inner.type):
+        offsets = inner.offsets.to_numpy(zero_copy_only=False)
+        widths = np.diff(offsets.astype(np.int64, copy=False))
+        if widths.size == 0 or int(widths[0]) <= 0 or not np.all(widths == widths[0]):
+            return None
+        flat = inner.flatten().to_numpy(zero_copy_only=False)
+        return np.asarray(flat, dtype=np.float32).reshape(len(inner), int(widths[0]))
+    flat = cell.flatten().to_numpy(zero_copy_only=False)
+    if flat.size == 0:
+        return None
+    return np.asarray(flat, dtype=np.float32).reshape(1, -1)
+
+
+def _spectrum_info(column, index: int) -> dict | None:
+    cell = _column_cell(column, index)
+    if cell is None or cell.null_count or not hasattr(cell, "field"):
+        return None
+    n_time = cell.field("n_time")
+    n_freq = cell.field("n_freq")
+    if n_time.null_count or n_freq.null_count:
+        return None
+    return {"n_time": int(n_time[0].as_py()), "n_freq": int(n_freq[0].as_py())}
+
+
+class MappedSpectra:
+    """One memory-mapped dataset. Rows are decoded when a batch asks for them."""
+
+    def __init__(self, path: str) -> None:
+        self.path = os.path.abspath(path)
+        dataset = open_dataset(self.path)
+        table = _arrow_table(dataset)
+        names = set(table.column_names)
+        if "targets" not in names and "target" not in names:
+            raise ValueError(f"{self.path} has neither 'targets' nor 'target'.")
+        self.targets = table.column("targets") if "targets" in names else None
+        self.target = table.column("target") if "target" in names else None
+        self.info = table.column("info") if "info" in names else None
+        valid = np.zeros(table.num_rows, dtype=bool)
+        if self.targets is not None:
+            valid = valid | _nonempty_mask(self.targets)
+        if self.target is not None:
+            valid = valid | _nonempty_mask(self.target)
+        self.rows = np.flatnonzero(valid).astype(np.int64, copy=False)
+
+    def __len__(self) -> int:
+        return int(self.rows.shape[0])
+
+    def __getitem__(self, index: int) -> torch.Tensor:
+        row = int(self.rows[index])
+        matrix = None if self.targets is None else _list_matrix(self.targets, row)
+        if matrix is not None:
+            info = None if self.info is None else _spectrum_info(self.info, row)
+            array = orient_spectrum(matrix, info)
+        else:
+            series = None if self.target is None else _list_matrix(self.target, row)
+            if series is None:
+                raise IndexError(f"{self.path} row {row} has no values.")
+            array = series
+        owned = np.array(array, dtype=np.float32, copy=True, order="C")
+        return torch.from_numpy(owned)
+
+
+class _SpectrumSequence:
+    """Several mapped datasets addressed as one sequence."""
+
+    def __init__(self, parts: Sequence[MappedSpectra]) -> None:
+        self.parts = list(parts)
+        self.path = ",".join(part.path for part in self.parts)
+        self.offsets = []
+        total = 0
+        for part in self.parts:
+            self.offsets.append(total)
+            total += len(part)
+        self.total = total
+
+    def __len__(self) -> int:
+        return self.total
+
+    def __getitem__(self, index: int) -> torch.Tensor:
+        for offset, part in zip(self.offsets, self.parts):
+            if index < offset + len(part):
+                return part[index - offset]
+        raise IndexError(index)
+
+
+def open_training_spectra(paths: str | Sequence[str], process_index: int = 0):
+    """Open only the shard assigned to ``process_index``.
+
+    A directory of ``0``, ``1``, ``2``, ... is split across processes. The file
+    stays memory-mapped; a row is decoded when training samples it.
+    """
+    sources = training_sources(paths, process_index)
+    if not sources:
+        raise FileNotFoundError(f"No training spectra found in {paths}.")
+    parts = [MappedSpectra(path) for path in sources]
+    if len(parts) == 1:
+        return parts[0]
+    return _SpectrumSequence(parts)
+
+
 def load_spectra(paths: Sequence[str]) -> list[torch.Tensor]:
     """Load every ``targets`` or ``target`` row under ``paths`` into memory.
 
@@ -304,12 +477,6 @@ def frequency_hidden(
     return hidden
 
 
-def bernoulli_hidden(
-    channels: int, patches: int, ratio: float, rng: np.random.Generator
-) -> np.ndarray:
-    return rng.random((channels, patches)) < ratio
-
-
 def visible_from_hidden(hidden: np.ndarray, patch_size: int) -> torch.Tensor:
     visible = ~np.repeat(hidden, patch_size, axis=1)
     return torch.from_numpy(np.ascontiguousarray(visible.astype(np.float32)))
@@ -374,6 +541,7 @@ def pack_groups(
     task: str | None = None,
     dataset: str | None = None,
     dataset_index: int | None = None,
+    context_length: int | None = None,
 ) -> dict:
     values = [item[0] for item in groups]
     masks = [item[1] for item in groups]
@@ -394,6 +562,8 @@ def pack_groups(
         batch["dataset"] = dataset
     if dataset_index is not None:
         batch["dataset_id"] = torch.full((rows,), dataset_index, dtype=torch.long)
+    if context_length is not None:
+        batch["context_length"] = torch.full((rows,), int(context_length), dtype=torch.long)
     return batch
 
 
@@ -409,20 +579,32 @@ def _flush_groups(groups, batch_size: int, task: str, dataset: str, dataset_inde
     bucket = []
     rows = 0
     length = None
-    for values, mask in groups:
-        same_length = length is None or values.shape[-1] == length
+    context = None
+    for values, mask, ctx in groups:
+        same_window = length is None or (
+            values.shape[-1] == length and ctx == context
+        )
         fits = rows + values.shape[0] <= batch_size
-        if bucket and (not same_length or not fits):
+        if bucket and (not same_window or not fits):
             yield pack_groups(
-                bucket, task=task, dataset=dataset, dataset_index=dataset_index
+                bucket,
+                task=task,
+                dataset=dataset,
+                dataset_index=dataset_index,
+                context_length=context,
             )
-            bucket, rows, length = [], 0, None
+            bucket, rows, length, context = [], 0, None, None
         bucket.append((values, mask))
         rows += values.shape[0]
         length = values.shape[-1]
+        context = ctx
     if bucket:
         yield pack_groups(
-            bucket, task=task, dataset=dataset, dataset_index=dataset_index
+            bucket,
+            task=task,
+            dataset=dataset,
+            dataset_index=dataset_index,
+            context_length=context,
         )
 
 
@@ -521,10 +703,11 @@ def _require_patch_multiple(
 
 class TFSpecFormerPretrainEvalDataset(IterableDataset):
     """
-    Finite evaluation windows for time forecast, frequency forecast, and random fill.
+    Finite evaluation windows for random reconstruction and time forecast.
 
-    Each batch is one task and one dataset. ``values`` still holds the targets, and
-    ``input_mask`` is 0 on the positions the model has to reconstruct.
+    Each batch is one task, one dataset, and one context length. ``values`` still
+    holds the targets, and ``input_mask`` is 0 on the positions the model has to
+    reconstruct. Windows slide forward by one context length.
     """
 
     def __init__(
@@ -536,17 +719,15 @@ class TFSpecFormerPretrainEvalDataset(IterableDataset):
         time_contexts: Sequence[int],
         horizons: Sequence[int],
         random_lengths: Sequence[int],
-        frequency_channels: int = MIN_FREQUENCY_CHANNELS,
-        frequency_time: int = 1024,
-        random_ratio: float = 0.4,
+        random_ratio: float = 0.35,
     ) -> None:
         super().__init__()
         _require_patch_multiple(time_contexts, patch_size, "context")
         _require_patch_multiple(horizons, patch_size, "horizon")
         _require_patch_multiple(random_lengths, patch_size, "random")
-        if frequency_time % patch_size != 0:
+        if not 0.0 <= random_ratio <= 1.0:
             raise ValueError(
-                f"frequency time {frequency_time} is not a multiple of patch size {patch_size}."
+                f"random_ratio must be between 0 and 1, found {random_ratio}."
             )
         self.series = coerce_named_spectra(inputs)
         self.names = [name for name, _ in self.series]
@@ -555,8 +736,6 @@ class TFSpecFormerPretrainEvalDataset(IterableDataset):
         self.time_contexts = [int(length) for length in time_contexts]
         self.horizons = [int(length) for length in horizons]
         self.random_lengths = [int(length) for length in random_lengths]
-        self.frequency_channels = int(frequency_channels)
-        self.frequency_time = int(frequency_time)
         self.random_ratio = float(random_ratio)
 
     def __iter__(self) -> Iterator[dict]:
@@ -565,13 +744,6 @@ class TFSpecFormerPretrainEvalDataset(IterableDataset):
                 self._time_examples(series),
                 self.batch_size,
                 "time",
-                name,
-                dataset_index,
-            )
-            yield from _flush_groups(
-                self._frequency_examples(series),
-                self.batch_size,
-                "frequency",
                 name,
                 dataset_index,
             )
@@ -594,22 +766,8 @@ class TFSpecFormerPretrainEvalDataset(IterableDataset):
                     window = series[:, start : start + total].clone()
                     mask = torch.ones_like(window)
                     mask[:, -horizon:] = 0
-                    yield from _chunk_rows(window, mask, self.batch_size)
-
-    def _frequency_examples(self, series: torch.Tensor):
-        time = self.frequency_time
-        visible_channels = self.frequency_channels
-        block = visible_channels + 1
-        if series.shape[-1] < time or series.shape[0] < block:
-            return
-        usable = series[:, :time]
-        views = (usable, usable.flip(0))
-        for view in views:
-            for start in range(0, view.shape[0] - block + 1):
-                chunk = view[start : start + block].clone()
-                mask = torch.ones_like(chunk)
-                mask[-1] = 0
-                yield chunk, mask
+                    for values, row_mask in _chunk_rows(window, mask, self.batch_size):
+                        yield values, row_mask, context
 
     def _random_examples(self, series: torch.Tensor, name: str):
         channels, length = series.shape
@@ -621,9 +779,12 @@ class TFSpecFormerPretrainEvalDataset(IterableDataset):
             for start in range(0, length - window + 1, window):
                 chunk = series[:, start : start + window].clone()
                 rng = np.random.default_rng(_stable_seed(name, window, start))
-                hidden = bernoulli_hidden(channels, patches, self.random_ratio, rng)
+                hidden = random_hidden(
+                    channels, patches, self.random_ratio, self.random_ratio, rng
+                )
                 mask = visible_from_hidden(hidden, patch)
-                yield from _chunk_rows(chunk, mask, self.batch_size)
+                for values, row_mask in _chunk_rows(chunk, mask, self.batch_size):
+                    yield values, row_mask, window
 
 
 def _stable_seed(*parts) -> int:

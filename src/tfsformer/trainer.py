@@ -2,6 +2,7 @@ import copy
 import os
 from datetime import datetime
 
+import numpy as np
 import torch
 from accelerate import Accelerator
 from accelerate.utils import broadcast_object_list
@@ -18,17 +19,47 @@ from tfsformer.dataset import (
     TASK_IDS,
     TFSpecFormerDataset,
     TFSpecFormerPretrainEvalDataset,
-    load_spectra,
+    open_training_spectra,
 )
 from tfsformer.modeling import TFSpecFormerModel
-from tfsformer.utils import count_parameters, plot_forecast_grid
+from tfsformer.utils import (
+    count_parameters,
+    plot_masked_reconstruction,
+    plot_time_forecast,
+)
 
 EVAL_TASKS = tuple(TASK_IDS)
+VISUAL_SAMPLES = 36
+VISUAL_DIRS = {"random": "reconstruction", "time": "time_forecast"}
 
 
 def identity_collate(batch):
     """Return the already packed batch, keeping only tensors Accelerate can slice."""
     return {key: value for key, value in batch[0].items() if torch.is_tensor(value)}
+
+
+class _RowReservoir:
+    """Keep a fixed number of rows chosen uniformly from a stream."""
+
+    def __init__(self, limit: int, seed: int) -> None:
+        self.limit = limit
+        self.rng = np.random.default_rng(seed)
+        self.seen = 0
+        self.rows = []
+
+    def add(self, series: torch.Tensor, mask: torch.Tensor, pred: torch.Tensor) -> None:
+        item = (
+            series.detach().float().cpu().clone(),
+            mask.detach().float().cpu().clone(),
+            pred.detach().float().cpu().clone(),
+        )
+        self.seen += 1
+        if len(self.rows) < self.limit:
+            self.rows.append(item)
+            return
+        slot = int(self.rng.integers(0, self.seen))
+        if slot < self.limit:
+            self.rows[slot] = item
 
 
 def _supervised_rows(values: torch.Tensor, input_mask: torch.Tensor) -> torch.Tensor:
@@ -120,11 +151,14 @@ class TFSpecFormerPreTrainer(object):
         if self.train_inputs is not None:
             return self.train_inputs
         paths = self.training_config.data_paths
-        self.accelerator.print(f"Loading spectra from {paths}")
-        spectra = load_spectra(paths)
-        if not spectra:
+        spectra = open_training_spectra(paths, self.accelerator.process_index)
+        if len(spectra) == 0:
             raise FileNotFoundError(f"No spectra found in {paths}.")
-        self.accelerator.print(f"Loaded {len(spectra)} spectra into memory")
+        print(
+            f"Process {self.accelerator.process_index} reads {spectra.path} "
+            f"({len(spectra)} rows).",
+            flush=True,
+        )
         return spectra
 
     def _rows_per_process(self, rows: int) -> int:
@@ -164,8 +198,7 @@ class TFSpecFormerPreTrainer(object):
             time_contexts=self.training_config.eval_time_contexts,
             horizons=self.training_config.eval_horizons,
             random_lengths=self.training_config.eval_random_lengths,
-            frequency_channels=self.training_config.eval_frequency_channels,
-            frequency_time=self.training_config.eval_frequency_time,
+            random_ratio=self.training_config.eval_random_ratio,
         )
         self.eval_names = list(eval_dataset.names)
         if not self.eval_names:
@@ -244,8 +277,81 @@ class TFSpecFormerPreTrainer(object):
             self.scheduler.step()
         return outputs.loss.detach()
 
+    def _visual_quota(self, lengths: list[int]) -> dict[int, int]:
+        """Draw 36 random channels for every context length of one task."""
+        return {int(length): VISUAL_SAMPLES for length in lengths}
+
+    def _reservoirs_for_eval(self) -> dict[tuple[str, int], _RowReservoir]:
+        quotas = {
+            "random": self._visual_quota(self.training_config.eval_random_lengths),
+            "time": self._visual_quota(self.training_config.eval_time_contexts),
+        }
+        rank = self.accelerator.process_index
+        reservoirs = {}
+        for task, lengths in quotas.items():
+            for context, limit in lengths.items():
+                if limit < 1:
+                    continue
+                reservoirs[(task, context)] = _RowReservoir(
+                    limit, seed=rank * 1_000_003 + context + (0 if task == "random" else 17)
+                )
+        return reservoirs
+
+    def _remember_rows(self, reservoirs, batch, preds) -> None:
+        task_id = _scalar_id(batch.get("task_id"), len(EVAL_TASKS))
+        if task_id is None or preds is None or "context_length" not in batch:
+            return
+        task = EVAL_TASKS[task_id]
+        values = batch["values"]
+        mask = batch["input_mask"]
+        hidden = torch.isfinite(values) & (mask <= 0)
+        for index in range(values.shape[0]):
+            if not bool(hidden[index].any()):
+                continue
+            context = int(batch["context_length"][index].item())
+            reservoir = reservoirs.get((task, context))
+            if reservoir is None:
+                continue
+            reservoir.add(values[index], mask[index], preds[index])
+
+    def _save_channel_plot(self, series, mask, pred, path: str, task: str) -> bool:
+        series_np = series.numpy()
+        mask_np = mask.numpy()
+        pred_np = pred.numpy()
+        observed = np.isfinite(series_np)
+        hidden = (mask_np <= 0) & observed
+        if not hidden.any():
+            return False
+        quantiles = self.forecasting.quantiles
+        if task == "random":
+            figure = plot_masked_reconstruction(
+                series_np, hidden, pred_np, quantiles=quantiles
+            )
+        else:
+            figure = plot_time_forecast(
+                series_np, hidden, pred_np, quantiles=quantiles, max_context=768
+            )
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        figure.savefig(path, dpi=256, bbox_inches="tight")
+        plt.close(figure)
+        return True
+
+    def _save_visuals(self, step: int, reservoirs) -> list[str]:
+        rank = self.accelerator.process_index
+        root = os.path.join(self.checkpoint_dir, f"step-{step}")
+        saved = []
+        for (task, context), reservoir in reservoirs.items():
+            folder = os.path.join(
+                root, VISUAL_DIRS[task], f"context_length_{context}"
+            )
+            for index, (series, mask, pred) in enumerate(reservoir.rows):
+                path = os.path.join(folder, f"{index}_gpu{rank:02d}.jpg")
+                if self._save_channel_plot(series, mask, pred, path, task):
+                    saved.append(path)
+        return saved
+
     @torch.no_grad()
-    def _eval_step(self):
+    def _eval_step(self, step: int):
         self.model.eval()
         device = self.accelerator.device
         names = self.eval_names
@@ -255,21 +361,16 @@ class TFSpecFormerPreTrainer(object):
         task_count = torch.zeros(len(EVAL_TASKS), device=device)
         data_loss = torch.zeros(len(names), device=device)
         data_count = torch.zeros(len(names), device=device)
-        preview = None
-        preview_task = None
+        reservoirs = self._reservoirs_for_eval()
         for batch in self.eval_loader:
             outputs = self.model(
                 batch["values"], batch["input_mask"], batch["group_ids"]
             )
+            if outputs.quantile_preds is not None:
+                self._remember_rows(reservoirs, batch, outputs.quantile_preds)
             weight = _supervised_rows(batch["values"], batch["input_mask"]).to(device)
             task_id = _scalar_id(batch.get("task_id"), len(EVAL_TASKS))
             dataset_id = _scalar_id(batch.get("dataset_id"), len(names))
-            if (
-                preview is None
-                or (preview_task != TASK_IDS["time"] and task_id == TASK_IDS["time"])
-            ) and outputs.quantile_preds is not None:
-                preview = (batch, outputs.quantile_preds.detach())
-                preview_task = task_id
             if outputs.loss is None or float(weight) <= 0:
                 continue
             weighted = outputs.loss.detach().float() * weight
@@ -287,6 +388,7 @@ class TFSpecFormerPreTrainer(object):
         task_count = self.accelerator.reduce(task_count, reduction="sum")
         data_loss = self.accelerator.reduce(data_loss, reduction="sum")
         data_count = self.accelerator.reduce(data_count, reduction="sum")
+        saved = self._save_visuals(step, reservoirs)
         self.model.train()
         overall = (total / count.clamp(min=1)).item()
         metrics = {"mask/all": overall}
@@ -298,41 +400,7 @@ class TFSpecFormerPreTrainer(object):
                 metrics[f"dataset/{name}"] = (
                     data_loss[index] / data_count[index]
                 ).item()
-        return overall, metrics, preview
-
-    @torch.no_grad()
-    def _preview_from_batch(self, batch):
-        self.model.eval()
-        outputs = self.model(batch["values"], batch["input_mask"], batch["group_ids"])
-        self.model.train()
-        if outputs.quantile_preds is None:
-            return None
-        return (batch, outputs.quantile_preds.detach())
-
-    def _visualize(self, step: int, preview) -> str | None:
-        batch, preds = preview
-        values = batch["values"].detach().float().cpu().numpy()
-        mask = batch["input_mask"].detach().float().cpu().numpy()
-        preds = preds.detach().float().cpu().numpy()
-        rows = []
-        for index in range(min(4, values.shape[0])):
-            observed = values[index] == values[index]
-            visible = (mask[index] > 0) & observed
-            hidden = (mask[index] <= 0) & observed
-            if not hidden.any():
-                continue
-            rows.append(
-                (values[index, visible], values[index, hidden], preds[index][:, hidden])
-            )
-        if not rows:
-            return None
-        figure = plot_forecast_grid(rows, quantiles=self.forecasting.quantiles)
-        folder = os.path.join(self.checkpoint_dir, f"step-{step}")
-        os.makedirs(folder, exist_ok=True)
-        path = os.path.join(folder, "forecast.png")
-        figure.savefig(path, bbox_inches="tight")
-        plt.close(figure)
-        return path
+        return overall, metrics, saved
 
     def save_checkpoint(self, step: int, train_loss: float, eval_loss: float) -> None:
         folder = os.path.join(self.checkpoint_dir, f"step-{step}")
@@ -368,7 +436,6 @@ class TFSpecFormerPreTrainer(object):
             range(1, self.num_training_steps + 1),
             disable=not self.accelerator.is_main_process,
         )
-        self._last_train_batch = None
         for step in progress:
             batch = train_dataset.sample_batch()
             loss = self._train_step(batch)
@@ -378,7 +445,6 @@ class TFSpecFormerPreTrainer(object):
                 progress.set_postfix(
                     loss=f"{loss_value:.4f}", lr=f"{learning_rate:.2e}"
                 )
-            self._last_train_batch = batch
             self._log(
                 step,
                 {
@@ -388,14 +454,23 @@ class TFSpecFormerPreTrainer(object):
             )
 
             if step % self.num_test_steps == 0 or step == self.num_training_steps:
-                eval_loss, eval_metrics, preview = self._eval_step()
-                if preview is None and self._last_train_batch is not None:
-                    preview = self._preview_from_batch(self._last_train_batch)
+                eval_loss, eval_metrics, saved = self._eval_step(step)
                 metrics = {"step/eval_loss": eval_loss, **eval_metrics}
-                if self.accelerator.is_main_process and preview is not None:
-                    figure_path = self._visualize(step, preview)
-                    if figure_path is not None and self._swanlab is not None:
-                        metrics["eval/forecast"] = self._swanlab.Image(figure_path)
+                if self._swanlab is not None:
+                    for label, token in (
+                        ("eval/reconstruction", "reconstruction"),
+                        ("eval/time_forecast", "time_forecast"),
+                    ):
+                        match = next(
+                            (
+                                path
+                                for path in saved
+                                if f"{os.sep}{token}{os.sep}" in path
+                            ),
+                            None,
+                        )
+                        if match is not None:
+                            metrics[label] = self._swanlab.Image(match)
                 self._log(step, metrics)
                 self.save_checkpoint(step, loss_value, eval_loss)
 
