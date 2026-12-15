@@ -74,7 +74,6 @@ BIN_HZ = SAMPLE_RATE_HZ / N_BINS
 HEADER = 36
 # input_ids = metadata + first 128 PSD tokens + BOS + PSD tokens 128..254
 BOS_AT = HEADER + N_TIME // 2
-SPLITS = ("train", "validation", "test")
 
 
 def read_tokens(path: Path) -> tuple[np.ndarray, np.ndarray]:
@@ -202,10 +201,13 @@ def recording_fields(header: np.ndarray) -> dict[str, np.ndarray]:
     }
 
 
-def load_split(source: Path, split: str) -> tuple[np.ndarray, dict[str, np.ndarray]]:
-    files = sorted(source.glob(f"{split}-*.parquet"))
+def load_rows(source: Path) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """Load every split. The published split assigns bins of one recording to
+    different partitions, so a spectrum is complete only after they are pooled.
+    """
+    files = sorted(source.glob("*.parquet"))
     if not files:
-        raise FileNotFoundError(f"No {split} parquet files in {source}.")
+        raise FileNotFoundError(f"No parquet files in {source}.")
     psd_parts = []
     field_parts: dict[str, list[np.ndarray]] = {}
     for index, path in enumerate(files, start=1):
@@ -215,10 +217,7 @@ def load_split(source: Path, split: str) -> tuple[np.ndarray, dict[str, np.ndarr
         psd_parts.append(psd)
         for name, values in fields.items():
             field_parts.setdefault(name, []).append(values)
-        print(
-            f"  {split} [{index}/{len(files)}] {path.name}: {len(psd)} bins",
-            flush=True,
-        )
+        print(f"  [{index}/{len(files)}] {path.name}: {len(psd)} bins", flush=True)
         del ids, labels, psd, header
     stacked = {name: np.concatenate(parts) for name, parts in field_parts.items()}
     return np.concatenate(psd_parts), stacked
@@ -333,30 +332,37 @@ def assemble(psd: np.ndarray, fields: dict[str, np.ndarray]):
     return table, n_freq
 
 
-def convert_split(source: Path, output: Path, split: str) -> None:
-    destination = output / split
-    if (destination / "dataset_info.json").is_file():
-        print(f"skip {destination}", flush=True)
+def convert_all(source: Path, output: Path) -> None:
+    import shutil
+
+    if (output / "dataset_info.json").is_file():
+        print(f"skip {output}", flush=True)
         return
-    psd, fields = load_split(source, split)
+    psd, fields = load_rows(source)
     table, n_freq = assemble(psd, fields)
     del psd, fields
-    temporary = output / f".{split}.tmp"
+    temporary = output.parent / f".{output.name}.tmp"
     if temporary.exists():
-        import shutil
-
         shutil.rmtree(temporary)
     Dataset(table).save_to_disk(temporary)
     del table
-    if destination.exists():
-        import shutil
-
-        shutil.rmtree(destination)
-    temporary.rename(destination)
+    # The bin-wise train/validation/test partitions are replaced by one
+    # dataset of complete recordings.
+    if output.exists():
+        for child in output.iterdir():
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+    else:
+        output.mkdir(parents=True)
+    for child in temporary.iterdir():
+        child.rename(output / child.name)
+    temporary.rmdir()
     print(
-        f"{split}: {len(n_freq)} recordings, "
+        f"{len(n_freq)} recordings, "
         f"bins/recording min={int(n_freq.min())} median={float(np.median(n_freq)):.0f} "
-        f"max={int(n_freq.max())} -> {destination}",
+        f"max={int(n_freq.max())} -> {output}",
         flush=True,
     )
 
@@ -367,8 +373,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=OUTPUT)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    for split in SPLITS:
-        convert_split(args.source, args.output, split)
+    convert_all(args.source, args.output)
 
 
 if __name__ == "__main__":

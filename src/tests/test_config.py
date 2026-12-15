@@ -36,7 +36,7 @@ class ConfigTest(unittest.TestCase):
             "tiny": [2, 4],
             "small": [2, 5],
             "base": [2, 5],
-            "large": [2, 5, 8],
+            "large": [2, 5],
         }
         for name, layers in expected.items():
             config = TFSpecFormerConfig.from_size(name)

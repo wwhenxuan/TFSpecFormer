@@ -16,9 +16,9 @@ MASK_MODES = ("random", "time", "frequency")
 
 # Width and depth presets used to check scaling. d_model == num_heads * d_kv.
 # ``attn_layers`` is 0-based. Listed layers are 1-based:
-# tiny uses ReLU on layers 2 and 4; small and base on 2 and 5; large on 2, 5, and 8.
+# tiny uses ReLU on layers 2 and 4; small, base, and large on 2 and 5.
 MODEL_SIZES = {
-    "tiny": {
+    "tiny": {  # 4.31M
         "d_model": 256,
         "d_kv": 64,
         "d_ff": 768,
@@ -26,7 +26,7 @@ MODEL_SIZES = {
         "num_heads": 4,
         "attn_layers": ["mha", "relu", "mha", "relu"],
     },
-    "small": {
+    "small": {  # 13.65M
         "d_model": 384,
         "d_kv": 64,
         "d_ff": 1152,
@@ -34,7 +34,7 @@ MODEL_SIZES = {
         "num_heads": 6,
         "attn_layers": ["mha", "relu", "mha", "mha", "relu", "mha"],
     },
-    "base": {
+    "base": {  # 24.12M
         "d_model": 512,
         "d_kv": 64,
         "d_ff": 1536,
@@ -42,13 +42,13 @@ MODEL_SIZES = {
         "num_heads": 8,
         "attn_layers": ["mha", "relu", "mha", "mha", "relu", "mha"],
     },
-    "large": {
+    "large": {  # 51.09M
         "d_model": 768,
         "d_kv": 64,
-        "d_ff": 3072,
-        "num_layers": 8,
+        "d_ff": 2048,
+        "num_layers": 6,
         "num_heads": 12,
-        "attn_layers": ["mha", "relu", "mha", "mha", "relu", "mha", "mha", "relu"],
+        "attn_layers": ["mha", "relu", "mha", "mha", "relu", "mha"],
     },
 }
 
