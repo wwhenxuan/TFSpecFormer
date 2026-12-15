@@ -1,3 +1,4 @@
+import copy
 import os
 from datetime import datetime
 
@@ -124,6 +125,15 @@ class TFSpecFormerPreTrainer(object):
         self.accelerator.print(f"Loaded {len(spectra)} spectra into memory")
         return spectra
 
+    def _rows_per_process(self, rows: int) -> int:
+        """Share a global row count evenly. Each process then samples whole groups."""
+        world = max(self.accelerator.num_processes, 1)
+        if rows < world or rows % world != 0:
+            raise ValueError(
+                f"batch size {rows} must be a positive multiple of the process count ({world})."
+            )
+        return rows // world
+
     def _build_loaders(self):
         train_inputs = self._resolve_train_inputs()
         eval_inputs = (
@@ -131,10 +141,17 @@ class TFSpecFormerPreTrainer(object):
             if self.eval_inputs is not None
             else self.training_config.eval_data_path
         )
+        local_rows = self._rows_per_process(self.training_config.batch_size)
+        local_training = copy.copy(self.training_config)
+        local_training.batch_size = local_rows
+        self.accelerator.print(
+            f"Each process samples {local_rows} rows "
+            f"({self.training_config.batch_size} across {self.accelerator.num_processes} processes)."
+        )
         train_dataset = TFSpecFormerDataset(
             train_inputs,
             self.forecasting,
-            self.training_config,
+            local_training,
             mode=DatasetMode.TRAIN,
             seed=self.accelerator.process_index,
         )
@@ -153,17 +170,14 @@ class TFSpecFormerPreTrainer(object):
             self.accelerator.print(
                 f"No eval spectra at {self.training_config.eval_data_path}"
             )
-        workers = self.training_config.num_workers
-        train_loader = DataLoader(
-            train_dataset,
+        eval_loader = DataLoader(
+            eval_dataset,
             batch_size=1,
             collate_fn=identity_collate,
-            num_workers=workers,
+            num_workers=0,
+            drop_last=True,
         )
-        eval_loader = DataLoader(
-            eval_dataset, batch_size=1, collate_fn=identity_collate, num_workers=0
-        )
-        return train_loader, eval_loader
+        return train_dataset, eval_loader
 
     def _setup_logging(self) -> None:
         if (
@@ -335,26 +349,25 @@ class TFSpecFormerPreTrainer(object):
         if self.resume_from_checkpoint and self.model_params_only:
             self._load_model_weights(self.resume_from_checkpoint)
 
-        train_loader, eval_loader = self._build_loaders()
-        self.model, self.optimizer, self.scheduler, train_loader, eval_loader = (
+        train_dataset, eval_loader = self._build_loaders()
+        self.model, self.optimizer, self.scheduler, eval_loader = (
             self.accelerator.prepare(
-                self.model, self.optimizer, self.scheduler, train_loader, eval_loader
+                self.model, self.optimizer, self.scheduler, eval_loader
             )
         )
-        self.train_loader = train_loader
+        self.train_dataset = train_dataset
         self.eval_loader = eval_loader
         if self.resume_from_checkpoint and not self.model_params_only:
             self.accelerator.load_state(self.resume_from_checkpoint)
 
         self._setup_logging()
-        train_iter = iter(self.train_loader)
         progress = tqdm(
             range(1, self.num_training_steps + 1),
             disable=not self.accelerator.is_main_process,
         )
         self._last_train_batch = None
         for step in progress:
-            batch = next(train_iter)
+            batch = train_dataset.sample_batch()
             loss = self._train_step(batch)
             loss_value = self.accelerator.gather(loss).mean().item()
             learning_rate = self.scheduler.get_last_lr()[0]

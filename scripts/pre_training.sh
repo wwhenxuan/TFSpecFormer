@@ -14,6 +14,10 @@ GPU_IDS="0,1,2,3"
 
 # tiny, small, base, or large.
 SIZE="tiny"
+# Total rows per step. Each GPU samples BATCH_SIZE/NUM_GPUS rows itself,
+# and a group stays on the GPU that sampled it.
+# tiny on 4x V100-32GB, sequence 2304: 896 rows per card, about 26 GiB.
+BATCH_SIZE=3584
 
 # Previous checkpoint to load. Leave empty to train from scratch.
 # Weights only: the checkpoint directory, or its pretrained/ subdirectory.
@@ -48,6 +52,10 @@ if [[ "$NUM_GPUS" -lt 1 ]]; then
   echo "NUM_GPUS must be at least 1." >&2
   exit 1
 fi
+if [[ "$BATCH_SIZE" -lt "$NUM_GPUS" || $((BATCH_SIZE % NUM_GPUS)) -ne 0 ]]; then
+  echo "BATCH_SIZE must be a positive multiple of NUM_GPUS (${NUM_GPUS})." >&2
+  exit 1
+fi
 if [[ "$MODEL_PARAMS_ONLY" != "0" && "$MODEL_PARAMS_ONLY" != "1" ]]; then
   echo "MODEL_PARAMS_ONLY must be 0 or 1." >&2
   exit 1
@@ -79,6 +87,7 @@ fi
 args=(
   src/pre_training.py
   --size "$SIZE"
+  --batch-size "$BATCH_SIZE"
   --checkpoint-path "$CHECKPOINT_PATH"
   --report-to "$REPORT_TO"
   --swanlab-project "$SWANLAB_PROJECT"

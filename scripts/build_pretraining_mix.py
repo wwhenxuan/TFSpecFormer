@@ -315,7 +315,9 @@ def write_shards(paths, kinds, grouped, block_order) -> list[tuple[int, int]]:
                 part = project(
                     table.take(pa.array(local_index, type=pa.int64())), kinds[block_id]
                 )
-                writers[shard].write_table(part)
+                per_row = max(part.nbytes // max(part.num_rows, 1), 1)
+                batch_rows = max(1, min(part.num_rows, (32 * 1024**2) // per_row))
+                writers[shard].write_table(part, writer_batch_size=batch_rows)
                 written += part.nbytes
                 del part
             del table
