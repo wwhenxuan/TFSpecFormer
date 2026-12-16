@@ -25,7 +25,7 @@ NUM_TRAINING_STEPS=500000
 NUM_TEST_STEPS=500
 # OneCycleLR warmup length. The schedule peaks at LEARNING_RATE, then anneals.
 NUM_WARMUP_STEPS=2048
-LEARNING_RATE=1e-4
+LEARNING_RATE=3e-4
 WEIGHT_DECAY=0.0
 BETA1=0.9
 BETA2=0.999
@@ -36,7 +36,7 @@ ANNEAL_STRATEGY="cos"
 # Previous checkpoint to load. Leave empty to train from scratch.
 # Weights only: a step directory, or its pretrained/ subdirectory.
 # Full state: a step directory, for example checkpoints/tfspecformer_tiny_20261215_192150/step-500.
-RESUME=""
+RESUME="checkpoints/tfspecformer_tiny_20261216_200040/step-5000"
 # 1: load only the pretrained weights and start a new optimizer.
 # 0: restore the optimizer, scheduler, and step as well.
 # This switch applies only when RESUME is set.
