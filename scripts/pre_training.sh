@@ -22,10 +22,10 @@ BATCH_SIZE=3072
 # Optimizer updates. One step is one global batch, not one pass over the data.
 NUM_TRAINING_STEPS=500000
 # Run evaluation and save a checkpoint every this many steps.
-NUM_TEST_STEPS=50
+NUM_TEST_STEPS=500
 # OneCycleLR warmup length. The schedule peaks at LEARNING_RATE, then anneals.
-NUM_WARMUP_STEPS=128
-LEARNING_RATE=5e-4
+NUM_WARMUP_STEPS=2048
+LEARNING_RATE=1e-4
 WEIGHT_DECAY=0.0
 BETA1=0.9
 BETA2=0.999
