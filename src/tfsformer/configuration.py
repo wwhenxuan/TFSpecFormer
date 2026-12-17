@@ -284,7 +284,7 @@ class TFSpecFormerTrainingConfig(object):
         self.eval_time_contexts = list(
             eval_time_contexts or [512, 768, 1024, 1280, 1536]
         )
-        self.eval_horizons = list(eval_horizons or [256])
+        self.eval_horizons = list(eval_horizons or [32, 64, 96, 128])
         self.eval_random_lengths = (
             list(eval_random_lengths)
             if eval_random_lengths is not None

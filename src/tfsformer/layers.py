@@ -280,6 +280,7 @@ class ReLUAttention(_QKVAttention):
         weights = torch.relu(scores) * (mask >= 0).to(dtype=scores.dtype)
         weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-6)
         weights = nn.functional.dropout(weights, p=dropout, training=self.training)
+
         output = torch.matmul(weights, value.float()).to(dtype=query.dtype)
         return output, weights.to(dtype=query.dtype)
 
