@@ -221,22 +221,34 @@ class MultiHeadAttention(_QKVAttention):
         eager: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         dropout = self.dropout_rate if self.training else 0.0
+        # Scores stay in fp32. The fp16 mask floor is only about -65504, so a
+        # large QK product otherwise overflows and the mask stops blocking.
+        query_f = query.float()
+        key_f = key.float()
+        value_f = value.float()
+        additive = torch.zeros_like(mask, dtype=torch.float32).masked_fill(
+            mask < 0, float("-inf")
+        )
         if eager:
-            scores = torch.matmul(query, key.transpose(-1, -2)) * self.scale
-            scores = scores + mask
-            weights = torch.softmax(scores.float(), dim=-1).to(dtype=scores.dtype)
+            scores = torch.matmul(query_f, key_f.transpose(-1, -2)) * self.scale
+            scores = scores + additive
+            weights = torch.softmax(scores, dim=-1)
+            weights = torch.where(
+                torch.isfinite(weights), weights, torch.zeros_like(weights)
+            )
             weights = nn.functional.dropout(weights, p=dropout, training=self.training)
-            return torch.matmul(weights, value), weights
+            output = torch.matmul(weights, value_f).to(dtype=query.dtype)
+            return output, weights.to(dtype=query.dtype)
 
         output = nn.functional.scaled_dot_product_attention(
-            query,
-            key,
-            value,
-            attn_mask=mask,
+            query_f,
+            key_f,
+            value_f,
+            attn_mask=additive,
             dropout_p=dropout,
             scale=self.scale,
         )
-        return output, None
+        return output.to(dtype=query.dtype), None
 
 
 class ReLUAttention(_QKVAttention):
@@ -260,11 +272,16 @@ class ReLUAttention(_QKVAttention):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         del eager
         dropout = self.dropout_rate if self.training else 0.0
-        scores = torch.matmul(query, key.transpose(-1, -2)) * self.scale
-        scores = scores + mask
-        weights = torch.relu(scores)
+        # ReLU does not bound the weights. On a long frequency axis the raw sum
+        # grows with both the score magnitude and the channel count, and fp16
+        # turns that into NaN. Divide by the positive mass so this stays an
+        # attention distribution.
+        scores = torch.matmul(query.float(), key.float().transpose(-1, -2)) * self.scale
+        weights = torch.relu(scores) * (mask >= 0).to(dtype=scores.dtype)
+        weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-6)
         weights = nn.functional.dropout(weights, p=dropout, training=self.training)
-        return torch.matmul(weights, value), weights
+        output = torch.matmul(weights, value.float()).to(dtype=query.dtype)
+        return output, weights.to(dtype=query.dtype)
 
 
 def build_attention(

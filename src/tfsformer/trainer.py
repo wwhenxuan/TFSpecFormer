@@ -272,7 +272,14 @@ class TFSpecFormerPreTrainer(object):
             )
             if outputs.loss is None:
                 raise RuntimeError("Training batch has no masked targets to supervise.")
+            # A non-finite loss would write NaNs into the weights. Drop the step.
+            if not torch.isfinite(outputs.loss):
+                self.model.zero_grad(set_to_none=True)
+                self.scheduler.step()
+                return outputs.loss.detach()
             self.accelerator.backward(outputs.loss)
+            if self.accelerator.sync_gradients:
+                self.accelerator.clip_grad_norm_(self.model.parameters(), 1.0)
             self.optimizer.step()
             self.scheduler.step()
         return outputs.loss.detach()

@@ -58,11 +58,11 @@ class TFSpecFormerForecastingConfig(object):
 
     def __init__(
         self,
-        context_length: int = 2048,
+        context_length: int = 1536,
         input_patch_size: int = 16,
         input_patch_stride: int = 16,
         output_patch_size: int = 16,
-        max_output_patches: int = 16,
+        max_output_patches: int = 8,
         quantiles: List[float] = None,
         use_arcsinh: bool = True,
         min_past: int = 32,
@@ -241,8 +241,8 @@ class TFSpecFormerTrainingConfig(object):
         num_warmup_steps: int = 1280,
         anneal_strategy: str = "cos",
         mask_mode_probs: Optional[Dict[str, float]] = None,
-        mask_ratio_min: float = 0.25,
-        mask_ratio_max: float = 0.40,
+        mask_ratio_min: float = 0.15,
+        mask_ratio_max: float = 0.35,
         data_paths: Optional[List[str]] = None,
         eval_data_path: str = "data/pretraining/test",
         eval_time_contexts: Optional[List[int]] = None,
@@ -281,7 +281,9 @@ class TFSpecFormerTrainingConfig(object):
         self.data_path = self.data_paths[0]
         self.eval_data_path = eval_data_path
         self.train_data_class = "all"
-        self.eval_time_contexts = list(eval_time_contexts or [512, 1024, 1536, 2048])
+        self.eval_time_contexts = list(
+            eval_time_contexts or [512, 768, 1024, 1280, 1536]
+        )
         self.eval_horizons = list(eval_horizons or [256])
         self.eval_random_lengths = (
             list(eval_random_lengths)

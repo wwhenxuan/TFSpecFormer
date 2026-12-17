@@ -211,6 +211,7 @@ class TFSpecFormerModel(PreTrainedModel):
                 f"values must have shape (batch, time), found {tuple(values.shape)}."
             )
         values = values.to(device=self.device, dtype=torch.float32)
+        values = values.masked_fill(~torch.isfinite(values), float("nan"))
         batch, length = values.shape
         observed = torch.isfinite(values)
         if input_mask is None:

@@ -13,19 +13,19 @@ NUM_GPUS=4
 GPU_IDS="0,1,2,3"
 
 # tiny, small, base, or large.
-SIZE="tiny"
+SIZE="small"
 # Total rows per step. Each GPU samples BATCH_SIZE/NUM_GPUS rows itself,
 # and a group stays on the GPU that sampled it.
 # tiny on 4x V100-32GB, sequence 2304: 896 rows per card, about 26 GiB.
-BATCH_SIZE=3072
+BATCH_SIZE=2048
 
 # Optimizer updates. One step is one global batch, not one pass over the data.
 NUM_TRAINING_STEPS=500000
 # Run evaluation and save a checkpoint every this many steps.
-NUM_TEST_STEPS=500
+NUM_TEST_STEPS=1000
 # OneCycleLR warmup length. The schedule peaks at LEARNING_RATE, then anneals.
 NUM_WARMUP_STEPS=2048
-LEARNING_RATE=3e-4
+LEARNING_RATE=1.5e-4
 WEIGHT_DECAY=0.0
 BETA1=0.9
 BETA2=0.999
@@ -36,7 +36,8 @@ ANNEAL_STRATEGY="cos"
 # Previous checkpoint to load. Leave empty to train from scratch.
 # Weights only: a step directory, or its pretrained/ subdirectory.
 # Full state: a step directory, for example checkpoints/tfspecformer_tiny_20261215_192150/step-500.
-RESUME="checkpoints/tfspecformer_tiny_20261216_200040/step-5000"
+RESUME="checkpoints/tfspecformer_small_20261217_033604/step-31000"
+
 # 1: load only the pretrained weights and start a new optimizer.
 # 0: restore the optimizer, scheduler, and step as well.
 # This switch applies only when RESUME is set.
