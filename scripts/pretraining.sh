@@ -109,7 +109,7 @@ if [[ -n "$GPU_IDS" ]]; then
 fi
 
 args=(
-  src/pre_training.py
+  src/pretraining.py
   --size "$SIZE"
   --batch-size "$BATCH_SIZE"
   --num-training-steps "$NUM_TRAINING_STEPS"
