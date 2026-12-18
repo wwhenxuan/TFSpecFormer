@@ -726,7 +726,7 @@ class TFSpecFormerDataset(IterableDataset):
 
     A slice keeps frequency order and shares one ``group_id``. Its window length is a
     multiple of the patch size, from ``min_past`` up to ``context_length``. Each group
-    uses one mask: random, time, or frequency.
+    uses one mask: random, or a future time span. Frequency masking is unused.
     """
 
     def __init__(

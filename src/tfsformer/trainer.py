@@ -141,7 +141,7 @@ class TFSpecFormerPreTrainer(object):
         scheduler = torch.optim.lr_scheduler.OneCycleLR(
             optimizer,
             max_lr=config.learning_rate,
-            total_steps=total,
+            total_steps=total * self.accelerator.num_processes,
             pct_start=warmup,
             anneal_strategy=config.anneal_strategy,
         )

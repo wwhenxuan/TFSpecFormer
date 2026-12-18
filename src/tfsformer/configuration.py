@@ -299,7 +299,7 @@ class TFSpecFormerTrainingConfig(object):
             )
         self.eval_random_ratio = eval_random_ratio
 
-        probs = dict(mask_mode_probs or {"random": 0.6, "time": 0.3, "frequency": 0.1})
+        probs = dict(mask_mode_probs or {"random": 0.9, "time": 0.1, "frequency": 0.0})
         missing = set(MASK_MODES) - set(probs)
         unknown = set(probs) - set(MASK_MODES)
         if missing or unknown:
