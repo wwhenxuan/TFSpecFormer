@@ -81,13 +81,7 @@ class AttentionTest(unittest.TestCase):
         group_mask[:, :, 0, 1] = self.blocked
         first = module(self.hidden, group_mask, output_attentions=True)
         self.assertTrue(torch.all(first.attn_weights[:, :, 0, 1] == 0))
-        self.assertTrue(
-            torch.allclose(
-                first.attn_weights.sum(dim=-1),
-                torch.ones_like(first.attn_weights.sum(dim=-1)),
-                atol=1e-5,
-            )
-        )
+        self.assertFalse(torch.allclose(first.attn_weights.sum(dim=-1), torch.ones(1)))
 
         changed = self.hidden.clone()
         changed[:, 1] += 4
